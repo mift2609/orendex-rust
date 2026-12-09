@@ -540,6 +540,12 @@ impl Drop for Decoder {
     }
 }
 
+/// Ukuran output decoder: yuv420p mbutuhake dimensi genap, dadi ukuran
+/// sesi ganjil dibunderake munggah banjur di-crop nalika konversi RGBA.
+fn decoder_size(width: u32, height: u32) -> (u32, u32) {
+    (width.next_multiple_of(2), height.next_multiple_of(2))
+}
+
 /// Argumen ffmpeg kanggo decode H.264 Annex B saka pipe kanthi latensi
 /// endhek.
 ///
@@ -549,9 +555,20 @@ impl Drop for Decoder {
 /// `-fflags nobuffer` sengaja ORA dienggo: ing tes pipe nyata kuwi malah
 /// nahan frame. Filter `fps=` uga dicopot (raw H.264 tanpa timestamp);
 /// wates 30 fps wis ditindakake server liwat `max_fps=30` lan frame
-/// keluwihan dibuwang ing channel texture. `scale` njamin ukuran RGBA
-/// persis kaya sing diwaca thread stdout sanajan ukuran encode beda.
+/// keluwihan dibuwang ing channel texture.
+///
+/// Output sengaja yuv420p, DUDU rgba: stream scrcpy saka Flip3 nggawa
+/// metadata warna sing ora konsisten (colorspace `gbr` karo primaries/
+/// trc bt709), lan konversi YUV->RGBA ing ffmpeg 9 gagal total
+/// (`dst: unknown gbr bt709 ...`, `Error reinitializing filters!`,
+/// error -38) sadurunge frame pertama metu. `setparams` + matriks/range
+/// eksplisit ing `scale` mimpin metadata dadi BT.709 limited — format
+/// nyata sing diencode MediaCodec — lan konversi menyang RGBA
+/// ditindakake ing Rust (`yuv420p_to_rgba`). `scale` njamin ukuran
+/// frame persis kaya sing diwaca thread stdout sanajan ukuran encode
+/// beda.
 fn decoder_args(width: u32, height: u32) -> Vec<String> {
+    let (coded_width, coded_height) = decoder_size(width, height);
     vec![
         "-hide_banner".to_owned(),
         "-loglevel".to_owned(),
@@ -568,7 +585,13 @@ fn decoder_args(width: u32, height: u32) -> Vec<String> {
         "pipe:0".to_owned(),
         "-an".to_owned(),
         "-vf".to_owned(),
-        format!("scale={width}:{height}:flags=fast_bilinear"),
+        format!(
+            "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709,\
+             scale={coded_width}:{coded_height}:flags=fast_bilinear\
+             :in_color_matrix=bt709:in_range=limited\
+             :out_color_matrix=bt709:out_range=limited,\
+             format=yuv420p"
+        ),
         "-fps_mode".to_owned(),
         "passthrough".to_owned(),
         "-flush_packets".to_owned(),
@@ -576,9 +599,49 @@ fn decoder_args(width: u32, height: u32) -> Vec<String> {
         "-f".to_owned(),
         "rawvideo".to_owned(),
         "-pix_fmt".to_owned(),
-        "rgba".to_owned(),
+        "yuv420p".to_owned(),
         "pipe:1".to_owned(),
     ]
+}
+
+/// Konversi siji frame yuv420p BT.709 limited-range menyang RGBA.
+///
+/// `coded_width`/`coded_height` yaiku dimensi frame saka ffmpeg (genap,
+/// bisa luwih gedhe siji piksel tinimbang ukuran sesi ganjil);
+/// `width`/`height` yaiku ukuran sesi sing ditampilke. Aritmetika
+/// integer 16.16 supaya cepet ing laptop lawas.
+fn yuv420p_to_rgba(
+    yuv: &[u8],
+    coded_width: u32,
+    coded_height: u32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    let coded_w = coded_width as usize;
+    let coded_h = coded_height as usize;
+    let chroma_w = coded_w / 2;
+    let y_plane = coded_w * coded_h;
+    let u_plane = y_plane + chroma_w * (coded_h / 2);
+    let mut rgba = vec![0u8; width as usize * height as usize * 4];
+    for row in 0..height as usize {
+        let y_row = row * coded_w;
+        let c_row = (row / 2) * chroma_w;
+        let out_row = row * width as usize * 4;
+        for col in 0..width as usize {
+            let y = i32::from(yuv[y_row + col]) - 16;
+            let u = i32::from(yuv[y_plane + c_row + col / 2]) - 128;
+            let v = i32::from(yuv[u_plane + c_row + col / 2]) - 128;
+            // BT.709 limited: R=1.164Y+1.793V, G=1.164Y-0.213U-0.533V,
+            // B=1.164Y+2.115U (koefisien x65536).
+            let yy = 76_309 * y + 32_768;
+            let out = out_row + col * 4;
+            rgba[out] = ((yy + 117_489 * v) >> 16).clamp(0, 255) as u8;
+            rgba[out + 1] = ((yy - 13_975 * u - 34_925 * v) >> 16).clamp(0, 255) as u8;
+            rgba[out + 2] = ((yy + 138_602 * u) >> 16).clamp(0, 255) as u8;
+            rgba[out + 3] = 255;
+        }
+    }
+    rgba
 }
 
 fn spawn_decoder(
@@ -625,11 +688,12 @@ fn spawn_decoder(
     let _ = shared;
     let stdout_alive = Arc::clone(&alive);
     thread::spawn(move || {
-        let frame_size = width as usize * height as usize * 4;
+        let (coded_width, coded_height) = decoder_size(width, height);
+        let frame_size = coded_width as usize * coded_height as usize * 3 / 2;
         let mut first_frame = true;
         loop {
-            let mut rgba = vec![0u8; frame_size];
-            if stdout.read_exact(&mut rgba).is_err() {
+            let mut yuv = vec![0u8; frame_size];
+            if stdout.read_exact(&mut yuv).is_err() {
                 // ffmpeg mati dhewe (dudu diganti/ditutup) sadurunge frame
                 // pertama: laporke minangka error karo stderr pungkasan,
                 // aja mung loading nganti timeout.
@@ -657,7 +721,7 @@ fn spawn_decoder(
             let frame = EmbeddedFrame {
                 width,
                 height,
-                rgba,
+                rgba: yuv420p_to_rgba(&yuv, coded_width, coded_height, width, height),
             };
             match frame_tx.try_send(frame) {
                 Ok(()) | Err(TrySendError::Full(_)) => {}
@@ -1291,10 +1355,59 @@ mod tests {
             joined.contains("scale=1280:800:flags=fast_bilinear"),
             "{joined}"
         );
+        // Metadata warna stream scrcpy ora konsisten (gbr + bt709) lan
+        // konversi RGBA ffmpeg 9 gagal sadurunge frame pertama. Output
+        // kudu yuv420p kanthi metadata dipin BT.709 limited; konversi
+        // RGBA ditindakake ing Rust.
+        assert!(joined.contains("setparams=range=limited"), "{joined}");
+        assert!(joined.contains("colorspace=bt709"), "{joined}");
+        assert!(joined.contains("in_color_matrix=bt709"), "{joined}");
+        assert!(joined.contains("out_color_matrix=bt709"), "{joined}");
+        assert!(joined.contains("format=yuv420p"), "{joined}");
+        assert!(joined.contains("-pix_fmt yuv420p"), "{joined}");
+        assert!(!joined.contains("rgba"), "{joined}");
         // nobuffer lan filter fps nahan frame ing pipe H.264 tanpa
         // timestamp; wates fps ditindakake server max_fps=30.
         assert!(!joined.contains("nobuffer"), "{joined}");
         assert!(!joined.contains("fps="), "{joined}");
+        // Ukuran sesi ganjil dibunderake munggah kanggo yuv420p.
+        assert_eq!(decoder_size(1279, 799), (1280, 800));
+        assert_eq!(decoder_size(1280, 800), (1280, 800));
+    }
+
+    #[test]
+    fn converts_yuv420p_bt709_limited_to_rgba() {
+        // Ireng: Y=16, U=V=128. Putih: Y=235, U=V=128.
+        let black = [16u8, 16, 16, 16, 128, 128];
+        assert_eq!(
+            yuv420p_to_rgba(&black, 2, 2, 2, 2),
+            vec![0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]
+        );
+        let white = [235u8, 235, 235, 235, 128, 128];
+        assert_eq!(
+            yuv420p_to_rgba(&white, 2, 2, 2, 2),
+            vec![
+                255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255
+            ]
+        );
+        // Abang BT.709 limited kira-kira Y=63, U=102, V=240.
+        let red = [63u8, 63, 63, 63, 102, 240];
+        let rgba = yuv420p_to_rgba(&red, 2, 2, 2, 2);
+        assert!(rgba[0] > 250, "{rgba:?}");
+        assert!(rgba[1] < 8, "{rgba:?}");
+        assert!(rgba[2] < 8, "{rgba:?}");
+        assert_eq!(rgba[3], 255);
+    }
+
+    #[test]
+    fn converts_yuv420p_with_odd_session_size_crop() {
+        // Frame coded 4x2, sesi 3x1: output persis 3 piksel.
+        let yuv = [235u8, 16, 235, 16, 235, 16, 235, 16, 128, 128, 128, 128];
+        let rgba = yuv420p_to_rgba(&yuv, 4, 2, 3, 1);
+        assert_eq!(rgba.len(), 3 * 4);
+        assert_eq!(&rgba[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&rgba[4..8], &[0, 0, 0, 255]);
+        assert_eq!(&rgba[8..12], &[255, 255, 255, 255]);
     }
 
     #[test]
