@@ -17,9 +17,10 @@ settings, media, dan pengaturan jendela.
 
 - Daftar dan pilihan device ADB.
 - Koneksi Wi-Fi ADB dengan `adb connect` dan pairing.
-- Membuka maximized di Wayland/niri; F11 untuk fullscreen desktop, Esc
-  untuk keluar fullscreen.
-- Desktop wallpaper gradient, ikon pin dengan hover, taskbar translucent,
+- Membuka fullscreen sendiri di Wayland/niri (bukan hanya maximized);
+  F11/Esc untuk keluar fullscreen, `--windowed` bila ingin jendela biasa.
+- Desktop wallpaper gradient mesh halus tanpa lingkaran besar, ikon pin
+  dengan hover, taskbar translucent,
   Back/Home/Recents.
 - App drawer besar beranimasi dengan pencarian, jumlah aplikasi, dan grid
   ikon + label responsif. Companion memakai `QUERY_ALL_PACKAGES` supaya
@@ -86,6 +87,14 @@ Cek daftar aplikasi dari terminal:
 
 ```bash
 ./target/release/orendex-rust --list-apps
+```
+
+Buka aplikasi langsung sebagai jendela embedded setelah boot selesai
+(berguna untuk shortcut desktop dan pengujian otomatis tanpa klik mouse):
+
+```bash
+./target/release/orendex-rust --open-app com.sec.android.gallery3d
+./target/release/orendex-rust --open-app com.sec.android.gallery3d/.GalleryActivity
 ```
 
 Pilih device tertentu:

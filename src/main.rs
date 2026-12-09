@@ -125,6 +125,7 @@ struct DexApp {
     dpi: u32,
     fullscreen: bool,
     desktop_fullscreen: bool,
+    pending_open_app: Option<String>,
     suppress_escape: bool,
     drawer_focus_pending: bool,
     audio: bool,
@@ -157,7 +158,7 @@ struct DexApp {
 }
 
 impl DexApp {
-    fn new() -> Self {
+    fn new(pending_open_app: Option<String>, desktop_fullscreen: bool) -> Self {
         let (bg_status_tx, bg_status_rx) = std::sync::mpsc::channel();
         let app = Self {
             devices: Vec::new(),
@@ -191,7 +192,8 @@ impl DexApp {
             resolution_index: 1,
             dpi: 200,
             fullscreen: false,
-            desktop_fullscreen: false,
+            desktop_fullscreen,
+            pending_open_app,
             suppress_escape: false,
             drawer_focus_pending: false,
             audio: true,
@@ -639,6 +641,44 @@ impl DexApp {
         self.launch_embedded(&app.package.clone(), &app.label.clone(), Some(app.clone()), true);
     }
 
+    fn launch_pending_open_app(&mut self) {
+        let Some(requested) = self.pending_open_app.take() else {
+            return;
+        };
+        let Some((package, activity)) = parse_open_app(&requested) else {
+            self.status = format!("Opsi --open-app tidak valid: {requested}");
+            return;
+        };
+        // Jalur sing padha persis karo klik ikon: golek app sing wis dimuat
+        // (label/ikon companion), banjur launch_app -> launch_embedded.
+        let app = self
+            .apps
+            .iter()
+            .find(|app| {
+                app.package == package
+                    && activity.as_ref().is_none_or(|activity| {
+                        &app.activity == activity
+                            || app.activity == format!("{package}{activity}")
+                            || app.activity == format!("{package}/{activity}")
+                    })
+            })
+            .cloned()
+            .or_else(|| {
+                self.apps
+                    .iter()
+                    .find(|app| app.package == package)
+                    .cloned()
+            })
+            .unwrap_or_else(|| AndroidApp {
+                label: label_for_package(&package),
+                package: package.clone(),
+                activity: activity.unwrap_or_default(),
+                icon_png: None,
+            });
+        self.panel = Panel::None;
+        self.launch_app(&app);
+    }
+
     fn adb_spawn(&mut self, args: Vec<String>, message: &str) {
         match Command::new("adb")
             .args(&args)
@@ -713,7 +753,15 @@ impl DexApp {
                     }
                     EmbeddedEvent::Size(width, height) => {
                         window.display_size = (width, height);
-                        window.status = format!("Embedded aktif {width}x{height}");
+                        window.status = if window.frame_received {
+                            format!("Embedded aktif {width}x{height}")
+                        } else {
+                            format!("Virtual display {width}x{height} siap; menunggu frame pertama...")
+                        };
+                    }
+                    EmbeddedEvent::FirstFrame(width, height) => {
+                        window.display_size = (width, height);
+                        window.status = format!("Frame pertama diterima {width}x{height}");
                     }
                     EmbeddedEvent::Error(error) => {
                         window.error = Some(error.clone());
@@ -734,7 +782,14 @@ impl DexApp {
                     }
                     EmbeddedEvent::Ended(status) => {
                         if window.error.is_none() {
-                            window.status = status;
+                            if window.frame_received {
+                                window.status = status;
+                            } else {
+                                window.error = Some(format!(
+                                    "{status} sebelum frame pertama diterima. Tekan Coba lagi atau Fallback eksternal."
+                                ));
+                                window.status = "Embedded berakhir tanpa frame".to_owned();
+                            }
                         }
                     }
                 }
@@ -743,8 +798,19 @@ impl DexApp {
             while let Ok(frame) = handle.frame_rx.try_recv() {
                 latest = Some(frame);
             }
+            if !window.frame_received
+                && window.error.is_none()
+                && window.started_at.elapsed() >= Duration::from_secs(25)
+            {
+                window.error = Some(format!(
+                    "Frame pertama belum datang setelah 25 detik. Status terakhir: {}. Tekan Coba lagi atau Fallback eksternal.",
+                    window.status
+                ));
+                window.status = "Timeout menunggu frame pertama".to_owned();
+            }
             if let Some(frame) = latest {
                 window.frame_received = true;
+                window.error = None;
                 frames_seen += 1;
                 window.display_size = (frame.width, frame.height);
                 let image = egui::ColorImage::from_rgba_unmultiplied(
@@ -1051,6 +1117,7 @@ impl eframe::App for DexApp {
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
+        self.launch_pending_open_app();
         self.prune_running();
         self.poll_windows(ctx);
         while let Ok(message) = self.bg_status_rx.try_recv() {
@@ -1240,16 +1307,16 @@ impl eframe::App for DexApp {
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                         ui.add_space(24.0);
-                        if ui.button("↻ Segarkan").clicked() {
+                        if top_action_button(ui, "↻ Segarkan").clicked() {
                             actions.push(Action::Refresh);
                         }
-                        if ui.button("Desktop virtual").clicked() {
+                        if top_action_button(ui, "Desktop virtual").clicked() {
                             actions.push(Action::Desktop);
                         }
-                        if ui.button("Mirror HP").clicked() {
+                        if top_action_button(ui, "Mirror HP").clicked() {
                             actions.push(Action::Mirror);
                         }
-                        if ui.button("Macro").clicked() {
+                        if top_action_button(ui, "Macro").clicked() {
                             actions.push(Action::TogglePanel(Panel::Macro));
                         }
                     });
@@ -1408,7 +1475,7 @@ impl DexApp {
                             Rounding::same(12.0),
                             Color32::from_rgb(8, 14, 26),
                         );
-                        if window.error.is_none() {
+                        if window.error.is_none() && window.started_at.elapsed() < Duration::from_secs(25) {
                             let spinner_rect = egui::Rect::from_center_size(
                                 rect.center() - Vec2::new(0.0, 34.0),
                                 Vec2::splat(34.0),
@@ -1420,7 +1487,8 @@ impl DexApp {
                             "Embedded gagal — lihat pesan di atas".to_owned()
                         } else if elapsed >= 15 {
                             format!(
-                                "Frame belum datang ({elapsed} dtk). Tekan Coba lagi atau Fallback eksternal."
+                                "Frame belum datang ({elapsed} dtk). {} Tekan Coba lagi atau Fallback eksternal.",
+                                window.status
                             )
                         } else {
                             format!("{} ({elapsed} dtk)", window.status)
@@ -2351,6 +2419,10 @@ fn apply_style(ctx: &egui::Context) {
     visuals.widgets.inactive.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 12);
     visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 42);
     visuals.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 30);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0, Color32::WHITE);
     visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(59, 130, 246, 150);
     visuals.widgets.active.weak_bg_fill = Color32::from_rgba_unmultiplied(59, 130, 246, 110);
     ctx.set_visuals(visuals);
@@ -2371,32 +2443,103 @@ fn apply_style(ctx: &egui::Context) {
 }
 
 fn paint_wallpaper(ui: &egui::Ui, rect: egui::Rect) {
-    let painter = ui.painter();
-    // Gradient diagonal alus nganggo mesh, dudu lingkaran flat gedhe.
+    // Gradient mesh multi-stop alus tanpa lingkaran/oval gedhe. Warna
+    // diinterpolasi per vertex supaya transisi ora katon flat utawa kaku.
+    fn mix(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> Color32 {
+        let t = t.clamp(0.0, 1.0);
+        Color32::from_rgb(
+            (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t).round() as u8,
+            (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t).round() as u8,
+            (a.2 as f32 + (b.2 as f32 - a.2 as f32) * t).round() as u8,
+        )
+    }
+    fn wallpaper_color(x: f32, y: f32) -> Color32 {
+        // Diagonal utama: navy peteng -> biru DeX -> indigo.
+        let diagonal = (x * 0.72 + y * 0.28).clamp(0.0, 1.0);
+        let base = if diagonal < 0.52 {
+            mix((5, 18, 43), (8, 67, 119), diagonal / 0.52)
+        } else {
+            mix((8, 67, 119), (35, 32, 92), (diagonal - 0.52) / 0.48)
+        };
+        // Aksen teal alus ing ndhuwur-tengen lan violet ing ngisor-kiwa,
+        // dicampur nganggo bobot Gaussian supaya ora ana pinggiran bentuk.
+        let teal_weight = (-(((x - 0.86) * 1.7).powi(2) + ((y - 0.08) * 2.1).powi(2))).exp() * 0.34;
+        let violet_weight = (-(((x - 0.08) * 1.55).powi(2) + ((y - 0.96) * 1.9).powi(2))).exp() * 0.30;
+        let warm_weight = (-(((x - 0.58) * 2.4).powi(2) + ((y - 0.82) * 2.8).powi(2))).exp() * 0.10;
+        let with_teal = mix(
+            (base.r(), base.g(), base.b()),
+            (13, 116, 128),
+            teal_weight,
+        );
+        let with_violet = mix(
+            (with_teal.r(), with_teal.g(), with_teal.b()),
+            (76, 49, 145),
+            violet_weight,
+        );
+        mix(
+            (with_violet.r(), with_violet.g(), with_violet.b()),
+            (154, 74, 35),
+            warm_weight,
+        )
+    }
+
+    const COLS: usize = 28;
+    const ROWS: usize = 18;
     let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.left_top(), Color32::from_rgb(8, 28, 66));
-    mesh.colored_vertex(rect.right_top(), Color32::from_rgb(14, 74, 138));
-    mesh.colored_vertex(rect.left_bottom(), Color32::from_rgb(42, 24, 96));
-    mesh.colored_vertex(rect.right_bottom(), Color32::from_rgb(10, 42, 92));
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 3, 2);
-    painter.add(egui::Shape::mesh(mesh));
-    // Glow lembut, alpha cilik supaya ora katon flat.
-    painter.circle_filled(
-        egui::pos2(rect.right() - rect.width() * 0.16, rect.top() + rect.height() * 0.12),
-        rect.width() * 0.30,
-        Color32::from_rgba_unmultiplied(56, 150, 255, 34),
+    for row in 0..=ROWS {
+        let y = row as f32 / ROWS as f32;
+        for col in 0..=COLS {
+            let x = col as f32 / COLS as f32;
+            mesh.colored_vertex(
+                egui::pos2(
+                    rect.left() + rect.width() * x,
+                    rect.top() + rect.height() * y,
+                ),
+                wallpaper_color(x, y),
+            );
+        }
+    }
+    for row in 0..ROWS {
+        for col in 0..COLS {
+            let top_left = (row * (COLS + 1) + col) as u32;
+            let top_right = top_left + 1;
+            let bottom_left = top_left + (COLS + 1) as u32;
+            let bottom_right = bottom_left + 1;
+            mesh.add_triangle(top_left, top_right, bottom_left);
+            mesh.add_triangle(top_right, bottom_right, bottom_left);
+        }
+    }
+    ui.painter().add(egui::Shape::mesh(mesh));
+    // Vignette tipis ing ngisor kanggo mbantu kontras status/taskbar.
+    let mut shade = egui::Mesh::default();
+    shade.colored_vertex(
+        egui::pos2(rect.left(), rect.bottom() - rect.height() * 0.24),
+        Color32::TRANSPARENT,
     );
-    painter.circle_filled(
-        egui::pos2(rect.left() + rect.width() * 0.20, rect.bottom() - rect.height() * 0.05),
-        rect.width() * 0.34,
-        Color32::from_rgba_unmultiplied(139, 92, 246, 30),
+    shade.colored_vertex(
+        egui::pos2(rect.right(), rect.bottom() - rect.height() * 0.24),
+        Color32::TRANSPARENT,
     );
-    painter.circle_filled(
-        egui::pos2(rect.center().x + rect.width() * 0.10, rect.center().y),
-        rect.width() * 0.18,
-        Color32::from_rgba_unmultiplied(249, 115, 22, 18),
+    shade.colored_vertex(
+        rect.left_bottom(),
+        Color32::from_rgba_unmultiplied(2, 8, 20, 92),
     );
+    shade.colored_vertex(
+        rect.right_bottom(),
+        Color32::from_rgba_unmultiplied(2, 8, 20, 92),
+    );
+    shade.add_triangle(0, 1, 2);
+    shade.add_triangle(1, 3, 2);
+    ui.painter().add(egui::Shape::mesh(shade));
+}
+
+fn top_action_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(14.5).strong().color(Color32::WHITE))
+            .fill(Color32::from_rgba_unmultiplied(4, 18, 38, 218))
+            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(147, 197, 253, 150)))
+            .rounding(Rounding::same(11.0)),
+    )
 }
 
 fn truncate_label(label: &str, max_chars: usize) -> String {
@@ -2812,6 +2955,63 @@ fn save_macro_profiles(profiles: &[(String, Vec<String>)]) -> std::io::Result<()
     std::fs::write(path, content)
 }
 
+fn parse_open_app(value: &str) -> Option<(String, Option<String>)> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let (package, activity) = match value.split_once('/') {
+        Some((package, activity)) => {
+            if activity.is_empty() {
+                return None;
+            }
+            (package, Some(activity.to_owned()))
+        }
+        None => (value, None),
+    };
+    let valid_package = package.contains('.')
+        && package
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_');
+    let valid_activity = activity.as_ref().is_none_or(|activity| {
+        activity
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '$')
+    });
+    if valid_package && valid_activity {
+        Some((package.to_owned(), activity))
+    } else {
+        None
+    }
+}
+
+fn parse_cli_open_app(args: &[String]) -> Result<Option<String>, String> {
+    let mut open_app = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--open-app" {
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| "--open-app butuh package utawa package/activity".to_owned())?;
+            if parse_open_app(value).is_none() {
+                return Err(format!("Nilai --open-app tidak valid: {value}"));
+            }
+            open_app = Some(value.clone());
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--open-app=") {
+            if parse_open_app(value).is_none() {
+                return Err(format!("Nilai --open-app tidak valid: {value}"));
+            }
+            open_app = Some(value.to_owned());
+        }
+        index += 1;
+    }
+    Ok(open_app)
+}
+
 fn print_apps() {
     let output = command_output("adb", &["devices"]).unwrap_or_default();
     let Some(serial) = parse_devices(&output).into_iter().next() else {
@@ -2838,29 +3038,46 @@ fn print_apps() {
 }
 
 fn main() -> eframe::Result {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--list-apps") {
         print_apps();
         return Ok(());
     }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        println!("OrenDex Rust\n\nPakai:\n  orendex-rust\n  orendex-rust --list-apps");
+        println!(
+            "OrenDex Rust\n\nPakai:\n  orendex-rust\n  orendex-rust --open-app <package>\n  orendex-rust --open-app <package/activity>\n  orendex-rust --windowed\n  orendex-rust --list-apps\n\nOrenDex mbukak fullscreen; F11/Esc kanggo metu. --open-app mbukak aplikasi dadi jendela embedded sakwise boot rampung."
+        );
         return Ok(());
     }
+    let open_app = match parse_cli_open_app(&args) {
+        Ok(open_app) => open_app,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
+    let windowed = args.iter().any(|arg| arg == "--windowed");
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("OrenDex")
+        .with_inner_size([1600.0, 960.0])
+        .with_min_inner_size([900.0, 560.0]);
+    viewport = if windowed {
+        viewport.with_maximized(true)
+    } else {
+        // Njaluk fullscreen dhewe wiwit mbukak, dudu mung maximized sing
+        // isih ninggalake panel niri (1366x716 ing tes nyata).
+        viewport.with_fullscreen(true)
+    };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("OrenDex")
-            .with_inner_size([1600.0, 960.0])
-            .with_min_inner_size([900.0, 560.0])
-            .with_maximized(true),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
         "OrenDex",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             apply_style(&cc.egui_ctx);
-            Ok(Box::new(DexApp::new()))
+            Ok(Box::new(DexApp::new(open_app, !windowed)))
         }),
     )
 }
@@ -2920,4 +3137,34 @@ mod tests {
         assert_eq!(items[0].title, "Budi");
         assert_eq!(label_for_package("com.example.my_app"), "My App");
     }
+    #[test]
+    fn parses_open_app_cli() {
+        assert_eq!(
+            parse_open_app("com.sec.android.gallery3d"),
+            Some(("com.sec.android.gallery3d".to_owned(), None))
+        );
+        assert_eq!(
+            parse_open_app("com.sec.android.gallery3d/.GalleryActivity"),
+            Some((
+                "com.sec.android.gallery3d".to_owned(),
+                Some(".GalleryActivity".to_owned())
+            ))
+        );
+        assert_eq!(parse_open_app("galeri"), None);
+        assert_eq!(parse_open_app("com.example/"), None);
+        assert_eq!(
+            parse_cli_open_app(&[
+                "--open-app".to_owned(),
+                "com.sec.android.gallery3d".to_owned(),
+            ])
+            .unwrap(),
+            Some("com.sec.android.gallery3d".to_owned())
+        );
+        assert_eq!(
+            parse_cli_open_app(&["--open-app=com.example.app/.Main".to_owned()]).unwrap(),
+            Some("com.example.app/.Main".to_owned())
+        );
+        assert!(parse_cli_open_app(&["--open-app".to_owned()]).is_err());
+    }
+
 }

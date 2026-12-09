@@ -34,6 +34,7 @@ pub struct EmbeddedFrame {
 pub enum EmbeddedEvent {
     Status(String),
     Size(u32, u32),
+    FirstFrame(u32, u32),
     Clipboard(String),
     Error(String),
     Ended(String),
@@ -581,6 +582,7 @@ fn spawn_decoder(
         .stdout
         .take()
         .ok_or_else(|| "stdout ffmpeg tidak tersedia".to_owned())?;
+    let frame_event_tx = event_tx.clone();
     if let Some(stderr) = child.stderr.take() {
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
@@ -591,10 +593,15 @@ fn spawn_decoder(
     let _ = shared;
     thread::spawn(move || {
         let frame_size = width as usize * height as usize * 4;
+        let mut first_frame = true;
         loop {
             let mut rgba = vec![0u8; frame_size];
             if stdout.read_exact(&mut rgba).is_err() {
                 break;
+            }
+            if first_frame {
+                first_frame = false;
+                let _ = frame_event_tx.send(EmbeddedEvent::FirstFrame(width, height));
             }
             let frame = EmbeddedFrame {
                 width,
@@ -642,6 +649,7 @@ fn run_video(
     }
     let mut decoder: Option<Decoder> = None;
     let mut config_packet: Option<Vec<u8>> = None;
+    let mut announced_first_media = false;
 
     while !stop.load(Ordering::SeqCst) {
         let header_vec = match read_exact_vec(&mut stream, 12) {
@@ -662,12 +670,23 @@ fn run_video(
                     current_size = Some((width, height));
                     decoder = None;
                     let _ = event_tx.send(EmbeddedEvent::Size(width, height));
+                    let _ = event_tx.send(EmbeddedEvent::Status(format!(
+                        "Virtual display {width}x{height} siap; menunggu config/frame H.264..."
+                    )));
                 }
             }
             PacketHeader::Media { config, size, .. } => {
                 let payload = read_exact_vec(&mut stream, size)?;
                 if config {
                     config_packet = Some(payload.clone());
+                    let _ = event_tx.send(EmbeddedEvent::Status(
+                        "Config H.264 diterima; menyiapkan decoder ffmpeg...".to_owned(),
+                    ));
+                } else if !announced_first_media {
+                    announced_first_media = true;
+                    let _ = event_tx.send(EmbeddedEvent::Status(
+                        "Packet video pertama diterima; decode frame pertama...".to_owned(),
+                    ));
                 }
                 let Some((width, height)) = current_size else {
                     continue;
@@ -683,6 +702,9 @@ fn run_video(
                         event_tx.clone(),
                         Arc::clone(&shared),
                     )?);
+                    let _ = event_tx.send(EmbeddedEvent::Status(format!(
+                        "Decoder ffmpeg {width}x{height} jalan; menunggu frame pertama..."
+                    )));
                     if !config {
                         if let Some(config) = &config_packet {
                             let decoder = decoder.as_mut().unwrap();
@@ -993,19 +1015,38 @@ fn run_session(
                 // scrcpy-server nolak START_APP yen virtual display durung
                 // dikenal (mung ngenteni 1 detik ing njero server). Enteni
                 // session packet pisanan dhisik, banjur kirim sepisan.
-                let deadline = Instant::now() + Duration::from_secs(8);
+                // Nek display ora siap, aja ngirim START_APP buta: status
+                // kudu jelas lan UI isa timeout/coba maneh.
+                let deadline = Instant::now() + Duration::from_secs(20);
                 while !writer_ready.load(Ordering::SeqCst)
                     && !writer_stop.load(Ordering::SeqCst)
                     && Instant::now() < deadline
                 {
                     thread::sleep(Duration::from_millis(50));
                 }
-                thread::sleep(Duration::from_millis(250));
-                if writer.write_all(&start_app_message(&package)).is_ok() {
-                    let _ = writer.flush();
-                    let _ = writer_events.send(EmbeddedEvent::Status(format!(
-                        "Membuka {package} ing virtual display..."
+                if writer_stop.load(Ordering::SeqCst) {
+                    // Sesi ditutup user; ora perlu error tambahan.
+                } else if !writer_ready.load(Ordering::SeqCst) {
+                    let _ = writer_events.send(EmbeddedEvent::Error(format!(
+                        "Virtual display belum siap setelah 20 detik, START_APP {package} tidak dikirim."
                     )));
+                } else {
+                    thread::sleep(Duration::from_millis(250));
+                    match writer
+                        .write_all(&start_app_message(&package))
+                        .and_then(|_| writer.flush())
+                    {
+                        Ok(()) => {
+                            let _ = writer_events.send(EmbeddedEvent::Status(format!(
+                                "START_APP {package} dikirim; menunggu frame pertama..."
+                            )));
+                        }
+                        Err(error) => {
+                            let _ = writer_events.send(EmbeddedEvent::Error(format!(
+                                "Gagal mengirim START_APP {package}: {error}"
+                            )));
+                        }
+                    }
                 }
             }
             while let Ok(message) = control_rx.recv() {
