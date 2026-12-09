@@ -21,14 +21,20 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 public class CompanionService extends Service {
     private volatile boolean running;
     private ServerSocket serverSocket;
     private Thread thread;
+    private volatile String cachedApps;
+    private volatile long cachedAppsAt;
 
     @Override
     public void onCreate() {
@@ -100,10 +106,21 @@ public class CompanionService extends Service {
     }
 
     private String appsTsv() {
+        // Ikon saben aplikasi kudu dirender dadi PNG; cache cekak supaya
+        // refresh desktop ora mbaleni gawean abot kuwi saben wektu.
+        String cached = cachedApps;
+        if (cached != null && System.currentTimeMillis() - cachedAppsAt < 20_000) {
+            return cached;
+        }
         PackageManager manager = getPackageManager();
-        Intent intent = new Intent(Intent.ACTION_MAIN);
-        intent.addCategory(Intent.CATEGORY_LAUNCHER);
-        List<ResolveInfo> resolved = manager.queryIntentActivities(intent, PackageManager.MATCH_ALL);
+        Map<String, ResolveInfo> byPackage = new LinkedHashMap<>();
+        collectLaunchable(manager, Intent.CATEGORY_LAUNCHER, byPackage);
+        collectLaunchable(manager, Intent.CATEGORY_LEANBACK_LAUNCHER, byPackage);
+
+        List<ResolveInfo> resolved = new ArrayList<>(byPackage.values());
+        resolved.sort(Comparator.comparing(
+                info -> String.valueOf(info.loadLabel(manager)).toLowerCase(Locale.ROOT)));
+
         StringBuilder result = new StringBuilder();
         for (ResolveInfo info : resolved) {
             String packageName = info.activityInfo.packageName;
@@ -115,7 +132,28 @@ public class CompanionService extends Service {
                     .append(clean(label == null ? packageName : label.toString())).append('\t')
                     .append(icon).append('\n');
         }
-        return result.toString();
+        String body = result.toString();
+        cachedApps = body;
+        cachedAppsAt = System.currentTimeMillis();
+        return body;
+    }
+
+    private void collectLaunchable(PackageManager manager, String category,
+                                   Map<String, ResolveInfo> byPackage) {
+        Intent intent = new Intent(Intent.ACTION_MAIN);
+        intent.addCategory(category);
+        // MATCH_ALL + QUERY_ALL_PACKAGES: tanpa kuwi aplikasi user ora katon
+        // ing Android 11+ amarga package visibility.
+        List<ResolveInfo> resolved =
+                manager.queryIntentActivities(intent, PackageManager.MATCH_ALL);
+        for (ResolveInfo info : resolved) {
+            if (info.activityInfo == null || !info.activityInfo.enabled
+                    || info.activityInfo.applicationInfo == null
+                    || !info.activityInfo.applicationInfo.enabled) {
+                continue;
+            }
+            byPackage.putIfAbsent(info.activityInfo.packageName, info);
+        }
     }
 
     private String notificationsTsv() {

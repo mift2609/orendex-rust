@@ -5,17 +5,26 @@ ditulis dengan Rust (`eframe`/`egui`) dan memakai ADB + scrcpy. Aplikasi
 pendamping Android menyediakan label aplikasi, ikon asli, dan notifikasi
 melalui server lokal di HP.
 
-OrenDex bukan Samsung DeX dan tidak menyalin kode/aset Android-Dex. Tampilan
-dan alur penggunaannya dibuat menyerupai menu DeX: desktop, taskbar bawah,
-app drawer di atas taskbar, panel notifikasi, quick settings, media, dan
-pengaturan jendela.
+OrenDex bukan Samsung DeX. Implementasinya clean-room: tidak membongkar,
+mendecompile, menyalin kode/aset, atau mengambil komponen internal
+Android-Dex maupun Samsung DeX. Perilaku publik yang terlihat pengguna
+diamati sebagai referensi alur, lalu diimplementasikan sendiri dengan
+protokol open-source scrcpy. Tampilannya menyerupai menu DeX: desktop,
+taskbar bawah, app drawer di atas taskbar, panel notifikasi, quick
+settings, media, dan pengaturan jendela.
 
 ## Fitur desktop
 
 - Daftar dan pilihan device ADB.
 - Koneksi Wi-Fi ADB dengan `adb connect` dan pairing.
-- Desktop, ikon aplikasi pin, taskbar translucent, Back/Home/Recents.
-- App drawer besar dengan pencarian dan grid ikon + label.
+- Membuka maximized di Wayland/niri; F11 untuk fullscreen desktop, Esc
+  untuk keluar fullscreen.
+- Desktop wallpaper gradient, ikon pin dengan hover, taskbar translucent,
+  Back/Home/Recents.
+- App drawer besar beranimasi dengan pencarian, jumlah aplikasi, dan grid
+  ikon + label responsif. Companion memakai `QUERY_ALL_PACKAGES` supaya
+  aplikasi user tidak tersembunyi package visibility Android 11+, lalu
+  hasilnya digabung dengan daftar ADB sebagai pengaman.
 - Label dan ikon asli dari companion; fallback daftar aplikasi lewat ADB dan
   ikon inisial bila companion belum aktif.
 - Boot/connection screen otomatis memeriksa ADB/device, memulai companion
@@ -23,7 +32,10 @@ pengaturan jendela.
   display sebelum masuk desktop. Error ditampilkan dengan tombol coba lagi.
 - Setiap aplikasi dibuka sebagai jendela embedded di dalam OrenDex, bukan
   jendela scrcpy eksternal. Jendela dapat digeser, diubah ukurannya,
-  diminimalkan, difokuskan dari taskbar, dan ditutup.
+  diminimalkan, dimaksimalkan/dipulihkan, difokuskan dari taskbar, dan
+  ditutup. Loading state, error, tombol Coba lagi, dan fallback eksternal
+  eksplisit tampil di dalam jendela. `START_APP` dikirim setelah session
+  packet virtual display pertama supaya tidak ditolak server.
 - Mirror layar HP dan desktop virtual juga tampil embedded.
 - Input klik/drag/swipe, scroll, Back/Home/Recents, keyboard dasar, dan teks
   diteruskan melalui control socket scrcpy.

@@ -506,8 +506,16 @@ fn accept_socket(
 
 struct Decoder {
     stdin: std::process::ChildStdin,
+    child: Child,
     width: u32,
     height: u32,
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 fn spawn_decoder(
@@ -533,6 +541,10 @@ fn spawn_decoder(
             "-i",
             "pipe:0",
             "-an",
+            // Layar laptop lawas: 30 fps cukup alus lan ngirit CPU decode
+            // + upload texture RGBA saben frame.
+            "-vf",
+            "fps=30",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -559,7 +571,7 @@ fn spawn_decoder(
             }
         });
     }
-    shared.add_child(child);
+    let _ = shared;
     thread::spawn(move || {
         let frame_size = width as usize * height as usize * 4;
         loop {
@@ -580,6 +592,7 @@ fn spawn_decoder(
     });
     Ok(Decoder {
         stdin,
+        child,
         width,
         height,
     })
@@ -601,8 +614,12 @@ fn run_video(
     event_tx: Sender<EmbeddedEvent>,
     stop: Arc<AtomicBool>,
     shared: Arc<Shared>,
+    display_ready: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let mut current_size = initial_size;
+    if current_size.is_some() {
+        display_ready.store(true, Ordering::SeqCst);
+    }
     if let Some((width, height)) = current_size {
         let _ = event_tx.send(EmbeddedEvent::Size(width, height));
     }
@@ -622,6 +639,8 @@ fn run_video(
         let header: [u8; 12] = header_vec.try_into().unwrap();
         match parse_packet_header(version_major, &header)? {
             PacketHeader::Session { width, height, .. } => {
+                // Virtual display wis digawe server; START_APP aman dikirim.
+                display_ready.store(true, Ordering::SeqCst);
                 if current_size != Some((width, height)) {
                     current_size = Some((width, height));
                     decoder = None;
@@ -710,6 +729,52 @@ fn drain_device_messages(mut stream: TcpStream, stop: Arc<AtomicBool>) {
     }
 }
 
+
+fn build_server_args(
+    config: &EmbeddedConfig,
+    version: &str,
+    scid: u32,
+    remote_server: &str,
+) -> Vec<String> {
+    let mut args = vec![
+        "-s".to_owned(),
+        config.serial.clone(),
+        "shell".to_owned(),
+        format!("CLASSPATH={remote_server}"),
+        "app_process".to_owned(),
+        "/".to_owned(),
+        "com.genymobile.scrcpy.Server".to_owned(),
+        version.to_owned(),
+        format!("scid={scid:08x}"),
+        "log_level=info".to_owned(),
+        "tunnel_forward=false".to_owned(),
+        // Eksplisit: dummy byte mung kanggo tunnel_forward, lan meta kudu
+        // tetep dikirim supaya parser ora geser ing versi server apa wae.
+        "send_dummy_byte=false".to_owned(),
+        "send_device_meta=true".to_owned(),
+        "send_stream_meta=true".to_owned(),
+        "send_frame_meta=true".to_owned(),
+        "video=true".to_owned(),
+        "audio=false".to_owned(),
+        format!("control={}", config.control_enabled),
+        "video_codec=h264".to_owned(),
+        "video_bit_rate=8000000".to_owned(),
+        "max_fps=30".to_owned(),
+        "stay_awake=true".to_owned(),
+        "cleanup=true".to_owned(),
+        "clipboard_autosync=false".to_owned(),
+    ];
+    if config.virtual_display {
+        args.push(format!(
+            "new_display={}x{}/{}",
+            config.width, config.height, config.dpi
+        ));
+        args.push("vd_destroy_content=true".to_owned());
+        args.push("vd_system_decorations=false".to_owned());
+    }
+    args
+}
+
 fn run_session(
     config: EmbeddedConfig,
     frame_tx: SyncSender<EmbeddedFrame>,
@@ -779,35 +844,11 @@ fn run_session(
         return Err(error);
     }
 
+    let _ = event_tx.send(EmbeddedEvent::Status(
+        "Menunggu scrcpy-server nyambung...".to_owned(),
+    ));
     let cleanup_reverse = |shared: &Shared| remove_reverse(shared);
-    let mut server_args = vec![
-        "-s".to_owned(),
-        config.serial.clone(),
-        "shell".to_owned(),
-        format!("CLASSPATH={remote_server}"),
-        "app_process".to_owned(),
-        "/".to_owned(),
-        "com.genymobile.scrcpy.Server".to_owned(),
-        version.clone(),
-        format!("scid={scid:08x}"),
-        "log_level=info".to_owned(),
-        "tunnel_forward=false".to_owned(),
-        "video=true".to_owned(),
-        "audio=false".to_owned(),
-        format!("control={}", config.control_enabled),
-        "video_codec=h264".to_owned(),
-        "stay_awake=true".to_owned(),
-        "cleanup=true".to_owned(),
-        "clipboard_autosync=false".to_owned(),
-    ];
-    if config.virtual_display {
-        server_args.push(format!(
-            "new_display={}x{}/{}",
-            config.width, config.height, config.dpi
-        ));
-        server_args.push("vd_destroy_content=true".to_owned());
-        server_args.push("vd_system_decorations=false".to_owned());
-    }
+    let server_args = build_server_args(&config, &version, scid, &remote_server);
 
     let mut server_child = match Command::new("adb")
         .args(&server_args)
@@ -913,6 +954,7 @@ fn run_session(
         Some((width, height))
     };
 
+    let display_ready = Arc::new(AtomicBool::new(version_major < 4));
     if let Some(control_stream) = control {
         let reader_stream = control_stream
             .try_clone()
@@ -921,13 +963,30 @@ fn run_session(
         thread::spawn(move || drain_device_messages(reader_stream, reader_stop));
 
         let mut writer = control_stream;
-        if let Some(package) = &config.package {
-            writer
-                .write_all(&start_app_message(package))
-                .map_err(|error| format!("Gagal mengirim START_APP {package}: {error}"))?;
-            let _ = writer.flush();
-        }
+        let start_package = config.package.clone();
+        let writer_ready = Arc::clone(&display_ready);
+        let writer_stop = Arc::clone(&stop);
+        let writer_events = event_tx.clone();
         thread::spawn(move || {
+            if let Some(package) = start_package {
+                // scrcpy-server nolak START_APP yen virtual display durung
+                // dikenal (mung ngenteni 1 detik ing njero server). Enteni
+                // session packet pisanan dhisik, banjur kirim sepisan.
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while !writer_ready.load(Ordering::SeqCst)
+                    && !writer_stop.load(Ordering::SeqCst)
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                thread::sleep(Duration::from_millis(250));
+                if writer.write_all(&start_app_message(&package)).is_ok() {
+                    let _ = writer.flush();
+                    let _ = writer_events.send(EmbeddedEvent::Status(format!(
+                        "Membuka {package} ing virtual display..."
+                    )));
+                }
+            }
             while let Ok(message) = control_rx.recv() {
                 if writer.write_all(&message).is_err() {
                     break;
@@ -941,6 +1000,7 @@ fn run_session(
         thread::spawn(move || while control_rx.recv().is_ok() {});
     }
 
+    let video_ready = Arc::clone(&display_ready);
     let video_stop = Arc::clone(&stop);
     let video_shared = Arc::clone(&shared);
     let video_event_tx = event_tx.clone();
@@ -953,6 +1013,7 @@ fn run_session(
             video_event_tx,
             video_stop,
             video_shared,
+            video_ready,
         )
     });
 
@@ -1029,7 +1090,10 @@ mod tests {
         assert_eq!(&scroll[13..15], &i16::MAX.to_be_bytes());
         assert_eq!(&scroll[15..17], &i16::MIN.to_be_bytes());
 
-        assert_eq!(start_app_message("com.sec.android.gallery3d")[0], 16);
+        let start = start_app_message("com.sec.android.gallery3d");
+        assert_eq!(start[0], 16);
+        assert_eq!(start[1] as usize, "com.sec.android.gallery3d".len());
+        assert_eq!(&start[2..], b"com.sec.android.gallery3d");
         assert_eq!(text_message("halo")[0], 1);
         assert_eq!(keycode_message(0, 66, 0).len(), 14);
     }
@@ -1044,6 +1108,32 @@ mod tests {
             map_coordinate((10.0, 100.0), (50.0, 50.0), (200.0, 100.0), (1280, 800)),
             None
         );
+    }
+
+    #[test]
+    fn server_args_are_explicit_for_scrcpy5() {
+        let config = EmbeddedConfig {
+            serial: "abc".to_owned(),
+            package: Some("com.sec.android.gallery3d".to_owned()),
+            virtual_display: true,
+            width: 1280,
+            height: 800,
+            dpi: 200,
+            control_enabled: true,
+        };
+        let args = build_server_args(&config, "5.0.1", 0x1234, "/data/local/tmp/s.jar");
+        for expected in [
+            "tunnel_forward=false",
+            "send_dummy_byte=false",
+            "send_device_meta=true",
+            "send_stream_meta=true",
+            "send_frame_meta=true",
+            "new_display=1280x800/200",
+            "vd_system_decorations=false",
+            "control=true",
+        ] {
+            assert!(args.iter().any(|arg| arg == expected), "missing {expected}");
+        }
     }
 
     #[test]
