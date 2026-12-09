@@ -100,6 +100,8 @@ struct DexApp {
     apps: Vec<AndroidApp>,
     notifications: Vec<PhoneNotification>,
     companion_ok: bool,
+    root_granted: bool,
+    root_status: String,
     search: String,
     panel: Panel,
     status: String,
@@ -172,6 +174,8 @@ impl DexApp {
             apps: Vec::new(),
             notifications: Vec::new(),
             companion_ok: false,
+            root_granted: false,
+            root_status: "Root opsional belum dicek".to_owned(),
             search: String::new(),
             panel: Panel::None,
             status: "Mencari HP lewat ADB...".to_owned(),
@@ -440,6 +444,13 @@ impl DexApp {
     }
 
     fn full_reconnect(&mut self) {
+        // If root was explicitly granted before, ask the companion to
+        // restart itself through its fixed allowlisted root action. The
+        // normal ADB start below remains the fallback.
+        if self.companion_ok && self.root_granted {
+            let _ = companion_post("/root/action/restart-companion");
+            std::thread::sleep(Duration::from_millis(900));
+        }
         self.stop_all_sessions();
         if let Some(serial) = self.serial.clone() {
             let _ = command_output(
@@ -458,6 +469,8 @@ impl DexApp {
         self.notifications.clear();
         self.textures.clear();
         self.companion_ok = false;
+        self.root_granted = false;
+        self.root_status = "Root akan dicek ulang setelah companion tersambung".to_owned();
         self.boot_ready = false;
         self.boot_pending = true;
         self.panel = Panel::None;
@@ -485,6 +498,8 @@ impl DexApp {
         self.notifications.clear();
         self.textures.clear();
         self.companion_ok = false;
+        self.root_granted = false;
+        self.root_status = "Root terputus bersama device".to_owned();
         self.boot_ready = false;
         self.boot_pending = false;
         self.adb_status = "Device diputuskan dan dilupakan".to_owned();
@@ -548,6 +563,7 @@ impl DexApp {
             }
             self.refresh_notifications();
         }
+        self.refresh_root_status();
         // Gabung karo daftar ADB: companion menang label/ikon, nanging
         // aplikasi sing mung katon ing ADB tetep mlebu drawer.
         let output = adb_shell(
@@ -569,10 +585,11 @@ impl DexApp {
             self.apps = merged;
         }
         self.status = format!(
-            "{} tersambung • {} aplikasi • companion {}",
+            "{} tersambung • {} aplikasi • companion {} • root {}",
             self.model,
             self.apps.len(),
-            if self.companion_ok { "aktif" } else { "belum aktif" }
+            if self.companion_ok { "aktif" } else { "belum aktif" },
+            if self.root_granted { "aktif" } else { "non-root" }
         );
     }
 
@@ -590,6 +607,57 @@ impl DexApp {
         if let Some(body) = companion_get("/notifications") {
             self.notifications = parse_notifications(&body);
         }
+    }
+
+    fn refresh_root_status(&mut self) {
+        if !self.companion_ok {
+            self.root_granted = false;
+            self.root_status = "Root belum dapat dicek; companion belum aktif".to_owned();
+            return;
+        }
+        if let Some(body) = companion_get("/root/status") {
+            if let Some(status) = parse_root_status(&body) {
+                self.root_granted = status.granted;
+                self.root_status = status.message;
+            }
+        }
+    }
+
+    fn enable_root(&mut self) {
+        self.root_status = "Menunggu izin root/Magisk di HP...".to_owned();
+        self.status = self.root_status.clone();
+        let tx = self.bg_status_tx.clone();
+        std::thread::spawn(move || {
+            // Magisk may wait for the user, so allow more time than a
+            // normal companion request and keep the desktop responsive.
+            let message = match companion_post_timeout("/root/enable", 25) {
+                Some(body) => format!("ROOT_STATUS\t{body}"),
+                None => "ROOT_STATUS\t0\t1\t0\t\tCompanion tidak menjawab permintaan root; memakai non-root\n".to_owned(),
+            };
+            let _ = tx.send(message);
+        });
+    }
+
+    fn root_action(&mut self, action: &'static str, label: &'static str) {
+        if !self.root_granted {
+            self.status = "Aktifkan root dulu dari Pengelola sambungan".to_owned();
+            return;
+        }
+        match companion_post(&format!("/root/action/{action}")) {
+            Some(body) if body.starts_with("1\t") => {
+                self.status = format!("Root: {label} berhasil");
+            }
+            Some(body) => {
+                self.status = format!(
+                    "Root: {label} gagal: {}",
+                    body.trim().trim_start_matches("0\t")
+                );
+            }
+            None => {
+                self.status = format!("Root: {label} gagal; companion tidak menjawab");
+            }
+        }
+        self.refresh_root_status();
     }
 
     fn refresh_quick_status(&mut self) {
@@ -1180,6 +1248,8 @@ enum Action {
     BootEnterDesktop,
     FullReconnect,
     ForgetDevice,
+    RootEnable,
+    RootAction(&'static str, &'static str),
 }
 
 impl eframe::App for DexApp {
@@ -1202,7 +1272,20 @@ impl eframe::App for DexApp {
         self.prune_running();
         self.poll_windows(ctx);
         while let Ok(message) = self.bg_status_rx.try_recv() {
-            self.status = message;
+            if let Some(body) = message.strip_prefix("ROOT_STATUS\t") {
+                if let Some(status) = parse_root_status(body) {
+                    self.root_granted = status.granted;
+                    self.root_status = status.message.clone();
+                    self.status = status.message;
+                    if self.root_granted {
+                        let _ = companion_post("/root/action/notification-listener");
+                        let _ = companion_post("/root/action/prepare-files");
+                        self.refresh();
+                    }
+                }
+            } else {
+                self.status = message;
+            }
         }
         let dropped: Vec<PathBuf> = ctx
             .input(|input| input.raw.dropped_files.clone())
@@ -1755,6 +1838,7 @@ impl DexApp {
                                 ("Jendela", &self.window_status),
                                 ("ADB / Device", &self.adb_status),
                                 ("Companion Service", &self.companion_status),
+                                ("Root (opsional)", &self.root_status),
                                 ("Embedded Display", &self.embedded_status),
                             ] {
                                 ui.horizontal(|ui| {
@@ -1796,7 +1880,7 @@ impl DexApp {
     fn show_connection(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         egui::Window::new("Pengelola sambungan")
             .anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -86.0])
-            .fixed_size([500.0, 520.0])
+            .fixed_size([520.0, 650.0])
             .resizable(false)
             .collapsible(false)
             .show(ctx, |ui| {
@@ -1824,6 +1908,44 @@ impl DexApp {
                     self.rss_mb, self.fps
                 ));
                 ui.label(format!("Jendela: {}", self.window_status));
+                ui.separator();
+                ui.label(RichText::new("Root / Magisk (opsional)").strong());
+                ui.label(&self.root_status);
+                ui.label(
+                    "Root hanya memakai aksi tetap OrenDex; tidak ada shell bebas. Tanpa root, fallback non-root tetap jalan.",
+                );
+                if ui.button("Aktifkan / Cek Root").clicked() {
+                    actions.push(Action::RootEnable);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(self.root_granted, egui::Button::new("Akses notifikasi"))
+                        .clicked()
+                    {
+                        actions.push(Action::RootAction(
+                            "notification-listener",
+                            "akses notifikasi",
+                        ));
+                    }
+                    if ui
+                        .add_enabled(self.root_granted, egui::Button::new("Bangunkan HP"))
+                        .clicked()
+                    {
+                        actions.push(Action::RootAction("wake", "bangunkan HP"));
+                    }
+                    if ui
+                        .add_enabled(self.root_granted, egui::Button::new("Folder file"))
+                        .clicked()
+                    {
+                        actions.push(Action::RootAction("prepare-files", "folder file"));
+                    }
+                    if ui
+                        .add_enabled(self.root_granted, egui::Button::new("Screenshot root"))
+                        .clicked()
+                    {
+                        actions.push(Action::RootAction("screenshot", "screenshot"));
+                    }
+                });
                 ui.separator();
                 if ui.button("Sambung Ulang Penuh").clicked() {
                     actions.push(Action::FullReconnect);
@@ -2326,6 +2448,8 @@ impl DexApp {
             }
             Action::FullReconnect => self.full_reconnect(),
             Action::ForgetDevice => self.forget_device(),
+            Action::RootEnable => self.enable_root(),
+            Action::RootAction(action, label) => self.root_action(action, label),
             Action::FocusWindow(id) => {
                 if let Some(window) = self.windows.iter_mut().find(|window| window.id == id) {
                     window.minimized = false;
@@ -2786,7 +2910,19 @@ fn companion_get(path: &str) -> Option<String> {
     companion_get_timeout(path, 3)
 }
 
+fn companion_post(path: &str) -> Option<String> {
+    companion_request("POST", path, 10)
+}
+
+fn companion_post_timeout(path: &str, timeout_secs: u64) -> Option<String> {
+    companion_request("POST", path, timeout_secs)
+}
+
 fn companion_get_timeout(path: &str, timeout_secs: u64) -> Option<String> {
+    companion_request("GET", path, timeout_secs)
+}
+
+fn companion_request(method: &str, path: &str, timeout_secs: u64) -> Option<String> {
     let mut stream = TcpStream::connect(("127.0.0.1", COMPANION_PORT)).ok()?;
     stream
         .set_read_timeout(Some(Duration::from_secs(timeout_secs)))
@@ -2794,12 +2930,41 @@ fn companion_get_timeout(path: &str, timeout_secs: u64) -> Option<String> {
     stream
         .set_write_timeout(Some(Duration::from_secs(timeout_secs)))
         .ok()?;
-    let request = format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    let request = format!(
+        "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
     stream.write_all(request.as_bytes()).ok()?;
     let mut response = String::new();
     stream.read_to_string(&mut response).ok()?;
     let (_, body) = response.split_once("\r\n\r\n")?;
     Some(body.to_owned())
+}
+
+struct RootStatus {
+    granted: bool,
+    message: String,
+}
+
+fn parse_root_status(output: &str) -> Option<RootStatus> {
+    let fields: Vec<&str> = output.trim().split('\t').collect();
+    if fields.len() < 5 {
+        return None;
+    }
+    let su_present = fields[0] == "1";
+    let enabled = fields[1] == "1";
+    let granted = fields[2] == "1";
+    let message = if granted {
+        "Root aktif (uid 0)".to_owned()
+    } else if !su_present {
+        "Root tidak ditemukan; memakai mode non-root".to_owned()
+    } else if !enabled {
+        "Root tersedia tetapi belum diaktifkan; memakai mode non-root".to_owned()
+    } else if fields[4].trim().is_empty() {
+        "Root belum diizinkan; memakai mode non-root".to_owned()
+    } else {
+        fields[4].trim().to_owned()
+    };
+    Some(RootStatus { granted, message })
 }
 
 fn parse_devices(output: &str) -> Vec<String> {
@@ -3211,6 +3376,17 @@ mod tests {
     fn parses_rss_mb() {
         assert_eq!(parse_rss_mb("Name:\torendex\nVmRSS:\t  67584 kB\n"), 66);
         assert_eq!(parse_rss_mb("ora ana"), 0);
+    }
+
+    #[test]
+    fn parses_root_status() {
+        let granted = parse_root_status("1\t1\t1\t0\tRoot aktif\n").unwrap();
+        assert!(granted.granted);
+        assert_eq!(granted.message, "Root aktif (uid 0)");
+        let denied = parse_root_status("1\t1\t0\t\tRoot ditolak\n").unwrap();
+        assert!(!denied.granted);
+        assert_eq!(denied.message, "Root ditolak");
+        assert!(parse_root_status("rusak").is_none());
     }
 
     #[test]

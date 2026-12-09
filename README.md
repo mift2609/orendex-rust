@@ -170,4 +170,24 @@ aplikasi dari ADB dan ikon inisial.
 - Clipboard tidak bekerja tanpa jendela embedded aktif, karena jalurnya
   control socket scrcpy, bukan companion. Kirim file hanya satu arah
   laptop→HP lewat drag-and-drop; belum ada penjelajah file HP.
+### Root opsional (Magisk)
+
+Companion dapat memakai root secara opsional bila HP memiliki Magisk/`su`.
+Aktifkan dari tombol **Aktifkan / cek root** di companion atau **Aktifkan /
+Cek Root** di Pengelola sambungan OrenDex, lalu setujui prompt Magisk di HP.
+Status root tampil di boot screen dan Pengelola sambungan.
+
+Root hanya menjalankan aksi tetap yang sudah ditentukan OrenDex: memeriksa
+`uid`, mengaktifkan listener notifikasi OrenDex, membangunkan HP, menyiapkan
+folder `Download/OrenDex`, screenshot ke folder tersebut, restart companion,
+dan query tetap daftar aplikasi launchable untuk menemukan aplikasi yang
+disembunyikan package visibility. Tidak ada endpoint shell bebas dan tidak ada
+parameter perintah dari jaringan. Companion tetap bind ke `127.0.0.1:28741`
+dan hanya diakses desktop lewat ADB forward lokal.
+
+Bila `su` tidak ada atau izin ditolak, OrenDex tetap berjalan non-root:
+daftar aplikasi/ikon companion, notifikasi dengan akses manual, embedded
+display, input, clipboard, dan fallback ADB tetap tersedia. Sambung Ulang
+Penuh memakai aksi restart companion root hanya bila root sebelumnya sudah
+diizinkan; bila tidak, companion dimulai lewat jalur ADB biasa.
 - Data companion hanya melewati localhost HP dan ADB forward lokal.

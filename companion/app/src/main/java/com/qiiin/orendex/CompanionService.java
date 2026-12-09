@@ -2,6 +2,8 @@ package com.qiiin.orendex;
 
 import android.app.Service;
 import android.content.Intent;
+import android.content.ComponentName;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
@@ -35,11 +37,18 @@ public class CompanionService extends Service {
     private Thread thread;
     private volatile String cachedApps;
     private volatile long cachedAppsAt;
+    private RootManager rootManager;
 
     @Override
     public void onCreate() {
         super.onCreate();
+        rootManager = new RootManager(this);
         running = true;
+        if (rootManager.isEnabled()) {
+            // Root was explicitly enabled before; Magisk should remember the
+            // grant. Never prompt merely because the service first starts.
+            new Thread(rootManager::requestRoot, "orendex-root-check").start();
+        }
         thread = new Thread(this::serve, "orendex-companion-server");
         thread.start();
     }
@@ -80,18 +89,31 @@ public class CompanionService extends Service {
              BufferedReader reader = new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
              OutputStream output = client.getOutputStream()) {
             String request = reader.readLine();
+            String method = "GET";
             String path = "/";
             if (request != null) {
                 String[] parts = request.split(" ");
-                if (parts.length >= 2) path = parts[1];
+                if (parts.length >= 2) {
+                    method = parts[0];
+                    path = parts[1];
+                }
             }
+            // Exact allowlisted routes only. Root actions require POST and
+            // accept no command or parameter from the network.
             String body;
-            if ("/health".equals(path)) {
+            if ("GET".equals(method) && "/health".equals(path)) {
                 body = "ok\n";
-            } else if ("/apps".equals(path)) {
+            } else if ("GET".equals(method) && "/apps".equals(path)) {
                 body = appsTsv();
-            } else if ("/notifications".equals(path)) {
+            } else if ("GET".equals(method) && "/notifications".equals(path)) {
                 body = notificationsTsv();
+            } else if ("GET".equals(method) && "/root/status".equals(path)) {
+                body = rootManager.status().toTsv();
+            } else if ("POST".equals(method) && "/root/enable".equals(path)) {
+                body = rootManager.requestRoot().toTsv();
+                cachedApps = null;
+            } else if ("POST".equals(method) && path.startsWith("/root/action/")) {
+                body = rootAction(path.substring("/root/action/".length()));
             } else {
                 body = "not found\n";
             }
@@ -103,6 +125,41 @@ public class CompanionService extends Service {
             output.flush();
         } catch (IOException ignored) {
         }
+    }
+
+    private String rootAction(String name) {
+        RootManager.Action action;
+        switch (name) {
+            case "notification-listener":
+                action = RootManager.Action.ENABLE_NOTIFICATION_LISTENER;
+                break;
+            case "wake":
+                action = RootManager.Action.WAKE_DEVICE;
+                break;
+            case "prepare-files":
+                action = RootManager.Action.PREPARE_FILES;
+                break;
+            case "screenshot":
+                action = RootManager.Action.SCREENSHOT;
+                break;
+            case "restart-companion":
+                // Reply first; the fixed root command force-stops this
+                // process and starts MainActivity again.
+                new Thread(() -> {
+                    try {
+                        Thread.sleep(500);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                    rootManager.run(RootManager.Action.RESTART_COMPANION);
+                }, "orendex-root-restart").start();
+                return "1\tRestart companion dijadwalkan\n";
+            default:
+                return "0\tAksi root tidak dikenal\n";
+        }
+        RootManager.Result result = rootManager.run(action);
+        return (result.ok ? "1" : "0") + "\t"
+                + clean(result.ok ? "Berhasil" : result.message) + "\n";
     }
 
     private String appsTsv() {
@@ -118,6 +175,39 @@ public class CompanionService extends Service {
         collectLaunchable(manager, Intent.CATEGORY_LEANBACK_LAUNCHER, byPackage);
 
         List<ResolveInfo> resolved = new ArrayList<>(byPackage.values());
+        // With explicit root permission, a fixed package-manager query can
+        // reveal launchable components hidden by package visibility. Labels
+        // and icons still come from PackageManager in this process.
+        if (rootManager.isGranted()) {
+            RootManager.Result rootApps = rootManager.queryLaunchable();
+            if (rootApps.ok) {
+                for (String line : rootApps.output.split("\n")) {
+                    String component = line.trim();
+                    int slash = component.indexOf('/');
+                    if (slash <= 0 || slash == component.length() - 1) continue;
+                    String packageName = component.substring(0, slash);
+                    String activity = component.substring(slash + 1);
+                    if (!validComponentPart(packageName) || !validComponentPart(activity)
+                            || byPackage.containsKey(packageName)) {
+                        continue;
+                    }
+                    if (activity.startsWith(".")) activity = packageName + activity;
+                    try {
+                        ApplicationInfo appInfo = manager.getApplicationInfo(
+                                packageName, PackageManager.MATCH_ALL);
+                        if (!appInfo.enabled) continue;
+                        ResolveInfo info = new ResolveInfo();
+                        info.activityInfo = manager.getActivityInfo(
+                                new ComponentName(packageName, activity), PackageManager.MATCH_ALL);
+                        if (info.activityInfo.enabled) {
+                            byPackage.put(packageName, info);
+                            resolved.add(info);
+                        }
+                    } catch (PackageManager.NameNotFoundException ignored) {
+                    }
+                }
+            }
+        }
         resolved.sort(Comparator.comparing(
                 info -> String.valueOf(info.loadLabel(manager)).toLowerCase(Locale.ROOT)));
 
@@ -185,6 +275,10 @@ public class CompanionService extends Service {
         } catch (RuntimeException error) {
             return "";
         }
+    }
+
+    private boolean validComponentPart(String value) {
+        return value != null && value.matches("[A-Za-z0-9_.$]+");
     }
 
     private String clean(String value) {
