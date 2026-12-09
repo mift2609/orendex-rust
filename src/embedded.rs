@@ -34,6 +34,7 @@ pub struct EmbeddedFrame {
 pub enum EmbeddedEvent {
     Status(String),
     Size(u32, u32),
+    Clipboard(String),
     Error(String),
     Ended(String),
 }
@@ -362,6 +363,22 @@ pub fn back_message(action: u8) -> Vec<u8> {
     vec![4, action] // BACK_OR_SCREEN_ON
 }
 
+pub fn get_clipboard_message() -> Vec<u8> {
+    vec![8, 0] // GET_CLIPBOARD, copy_key=none
+}
+
+pub fn set_clipboard_message(sequence: u64, paste: bool, text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(256 * 1024);
+    let mut message = Vec::with_capacity(14 + len);
+    message.push(9); // SET_CLIPBOARD
+    message.extend_from_slice(&sequence.to_be_bytes());
+    message.push(u8::from(paste));
+    message.extend_from_slice(&(len as u32).to_be_bytes());
+    message.extend_from_slice(&bytes[..len]);
+    message
+}
+
 fn parse_version(output: &str) -> Option<(String, u32)> {
     for token in output.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
         let token = token.trim_matches('.');
@@ -688,7 +705,7 @@ fn run_video(
     Ok(())
 }
 
-fn drain_device_messages(mut stream: TcpStream, stop: Arc<AtomicBool>) {
+fn drain_device_messages(mut stream: TcpStream, stop: Arc<AtomicBool>, event_tx: Sender<EmbeddedEvent>) {
     let mut one = [0u8; 1];
     while !stop.load(Ordering::SeqCst) {
         if stream.read_exact(&mut one).is_err() {
@@ -704,7 +721,10 @@ fn drain_device_messages(mut stream: TcpStream, stop: Arc<AtomicBool>) {
                         return Err(io::Error::new(io::ErrorKind::InvalidData, "clipboard too large"));
                     }
                     let mut data = vec![0u8; size];
-                    stream.read_exact(&mut data)
+                    stream.read_exact(&mut data).map(|()| {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        let _ = event_tx.send(EmbeddedEvent::Clipboard(text));
+                    })
                 })
             }
             1 => {
@@ -762,7 +782,7 @@ fn build_server_args(
         "max_fps=30".to_owned(),
         "stay_awake=true".to_owned(),
         "cleanup=true".to_owned(),
-        "clipboard_autosync=false".to_owned(),
+        "clipboard_autosync=true".to_owned(),
     ];
     if config.virtual_display {
         args.push(format!(
@@ -960,7 +980,8 @@ fn run_session(
             .try_clone()
             .map_err(|error| format!("Gagal clone socket control: {error}"))?;
         let reader_stop = Arc::clone(&stop);
-        thread::spawn(move || drain_device_messages(reader_stream, reader_stop));
+        let reader_events = event_tx.clone();
+        thread::spawn(move || drain_device_messages(reader_stream, reader_stop, reader_events));
 
         let mut writer = control_stream;
         let start_package = config.package.clone();
@@ -1096,6 +1117,13 @@ mod tests {
         assert_eq!(&start[2..], b"com.sec.android.gallery3d");
         assert_eq!(text_message("halo")[0], 1);
         assert_eq!(keycode_message(0, 66, 0).len(), 14);
+        assert_eq!(get_clipboard_message(), vec![8, 0]);
+        let clip = set_clipboard_message(7, true, "halo");
+        assert_eq!(clip[0], 9);
+        assert_eq!(&clip[1..9], &7u64.to_be_bytes());
+        assert_eq!(clip[9], 1);
+        assert_eq!(&clip[10..14], &4u32.to_be_bytes());
+        assert_eq!(&clip[14..], b"halo");
     }
 
     #[test]
@@ -1130,6 +1158,7 @@ mod tests {
             "send_frame_meta=true",
             "new_display=1280x800/200",
             "vd_system_decorations=false",
+            "clipboard_autosync=true",
             "control=true",
         ] {
             assert!(args.iter().any(|arg| arg == expected), "missing {expected}");

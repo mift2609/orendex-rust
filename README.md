@@ -45,7 +45,17 @@ settings, media, dan pengaturan jendela.
 - Pilihan resolusi, DPI, ukuran jendela embedded, mode keyboard, dan mode
   mouse. Audio embedded belum diteruskan; audio hanya tersedia pada fallback
   eksternal eksplisit.
-- Panel notifikasi dari companion.
+- Panel notifikasi dari companion, dimuat ulang otomatis tiap 15 detik
+  selama panel terbuka.
+- Clipboard teks laptop↔HP lewat control socket scrcpy (panel 📋);
+  butuh jendela embedded aktif. Perubahan clipboard HP dikirim otomatis
+  selama sesi embedded berjalan.
+- Seret file ke jendela OrenDex untuk mengirimnya ke
+  `Download/OrenDex` di HP lewat ADB.
+- Tombol 📷 di jendela embedded menyimpan screenshot PNG ke folder
+  Pictures laptop.
+- Indikator RAM proses OrenDex di taskbar dan RAM/FPS embedded di
+  pengelola sambungan.
 - Quick settings Wi-Fi, Bluetooth, mode pesawat, kecerahan, dan volume media.
 - Kontrol media previous/play-pause/next dan volume.
 - Macro dasar tap/swipe/keyevent/text/sleep lewat ADB dengan profil lokal.
@@ -145,4 +155,7 @@ aplikasi dari ADB dan ikon inisial.
   pada fallback eksternal.
 - Beberapa perintah quick settings dapat ditolak ROM Android tertentu.
 - Companion tidak dipasang otomatis oleh aplikasi desktop.
+- Clipboard tidak bekerja tanpa jendela embedded aktif, karena jalurnya
+  control socket scrcpy, bukan companion. Kirim file hanya satu arah
+  laptop→HP lewat drag-and-drop; belum ada penjelajah file HP.
 - Data companion hanya melewati localhost HP dan ADB forward lokal.

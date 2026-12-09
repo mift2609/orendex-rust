@@ -1,12 +1,13 @@
 mod embedded;
 
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, TextureHandle, Vec2};
-use embedded::{EmbeddedConfig, EmbeddedEvent, EmbeddedHandle};
+use embedded::{EmbeddedConfig, EmbeddedEvent, EmbeddedFrame, EmbeddedHandle};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 const COMPANION_PORT: u16 = 28741;
@@ -50,6 +51,7 @@ struct EmbeddedWindow {
     restore_size: Option<Vec2>,
     started_at: Instant,
     frame_received: bool,
+    last_frame: Option<EmbeddedFrame>,
     fallback_started: bool,
 }
 
@@ -63,6 +65,7 @@ enum Panel {
     Settings,
     Macro,
     Connection,
+    Clipboard,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,10 +144,21 @@ struct DexApp {
     macro_x2: i32,
     macro_y2: i32,
     macro_value: String,
+    clipboard_text: String,
+    clipboard_received: String,
+    clipboard_seq: u64,
+    bg_status_tx: Sender<String>,
+    bg_status_rx: Receiver<String>,
+    rss_mb: u64,
+    frames_count: u64,
+    fps: f32,
+    last_perf: Instant,
+    last_notif_refresh: Instant,
 }
 
 impl DexApp {
     fn new() -> Self {
+        let (bg_status_tx, bg_status_rx) = std::sync::mpsc::channel();
         let app = Self {
             devices: Vec::new(),
             serial: None,
@@ -197,6 +211,16 @@ impl DexApp {
             macro_x2: 540,
             macro_y2: 600,
             macro_value: "KEYCODE_SPACE".to_owned(),
+            clipboard_text: String::new(),
+            clipboard_received: String::new(),
+            clipboard_seq: 1,
+            bg_status_tx,
+            bg_status_rx,
+            rss_mb: read_rss_mb(),
+            frames_count: 0,
+            fps: 0.0,
+            last_perf: Instant::now(),
+            last_notif_refresh: Instant::now(),
         };
         app
     }
@@ -603,6 +627,7 @@ impl DexApp {
             restore_size: None,
             started_at: Instant::now(),
             frame_received: false,
+            last_frame: None,
             fallback_started: false,
         });
         self.active_window = Some(id);
@@ -675,6 +700,8 @@ impl DexApp {
     }
 
     fn poll_windows(&mut self, ctx: &egui::Context) {
+        let mut clipboard_updates: Vec<String> = Vec::new();
+        let mut frames_seen: u64 = 0;
         let mut fallback_requests: Vec<(String, String, Option<AndroidApp>, bool)> = Vec::new();
         for window in &mut self.windows {
             let Some(handle) = &window.handle else { continue };
@@ -702,6 +729,9 @@ impl DexApp {
                             ));
                         }
                     }
+                    EmbeddedEvent::Clipboard(text) => {
+                        clipboard_updates.push(text);
+                    }
                     EmbeddedEvent::Ended(status) => {
                         if window.error.is_none() {
                             window.status = status;
@@ -715,6 +745,7 @@ impl DexApp {
             }
             if let Some(frame) = latest {
                 window.frame_received = true;
+                frames_seen += 1;
                 window.display_size = (frame.width, frame.height);
                 let image = egui::ColorImage::from_rgba_unmultiplied(
                     [frame.width as usize, frame.height as usize],
@@ -743,7 +774,13 @@ impl DexApp {
                         frame.width, frame.height
                     );
                 }
+                window.last_frame = Some(frame);
             }
+        }
+        self.frames_count += frames_seen;
+        for text in clipboard_updates {
+            self.clipboard_received = text;
+            self.status = "Clipboard HP diterima".to_owned();
         }
         for (key, label, app, virtual_display) in fallback_requests {
             self.spawn_external(&key, &label, app.as_ref(), virtual_display);
@@ -788,6 +825,7 @@ impl DexApp {
             window.texture = None;
             window.error = None;
             window.frame_received = false;
+            window.last_frame = None;
             window.fallback_started = false;
             window.started_at = Instant::now();
             window.status = "Mencoba lagi sesi embedded...".to_owned();
@@ -796,6 +834,137 @@ impl DexApp {
             self.focus_request = Some(id);
             self.status = format!("Mencoba lagi {} di dalam OrenDex...", window.label);
         }
+    }
+
+
+    fn active_handle(&self) -> Option<&EmbeddedHandle> {
+        if let Some(id) = self.active_window {
+            if let Some(window) = self.windows.iter().find(|window| window.id == id) {
+                if let Some(handle) = &window.handle {
+                    return Some(handle);
+                }
+            }
+        }
+        self.windows.iter().find_map(|window| window.handle.as_ref())
+    }
+
+    fn send_clipboard(&mut self, paste: bool) {
+        if self.clipboard_text.is_empty() {
+            self.status = "Teks clipboard kosong".to_owned();
+            return;
+        }
+        let sequence = self.clipboard_seq;
+        self.clipboard_seq += 1;
+        let message =
+            embedded::set_clipboard_message(sequence, paste, &self.clipboard_text.clone());
+        let sent = self
+            .active_handle()
+            .map(|handle| handle.send_control(message));
+        match sent {
+            Some(result) => match result {
+                Ok(()) => {
+                    self.status = if paste {
+                        "Clipboard dikirim menyang HP lan ditempel".to_owned()
+                    } else {
+                        "Clipboard dikirim menyang HP".to_owned()
+                    }
+                }
+                Err(error) => self.status = format!("Clipboard gagal: {error}"),
+            },
+            None => {
+                self.status =
+                    "Clipboard butuh jendela embedded aktif. Bukak aplikasi dhisik.".to_owned()
+            }
+        }
+    }
+
+    fn get_clipboard(&mut self) {
+        let sent = self
+            .active_handle()
+            .map(|handle| handle.send_control(embedded::get_clipboard_message()));
+        match sent {
+            Some(result) => match result {
+                Ok(()) => self.status = "Njupuk clipboard saka HP...".to_owned(),
+                Err(error) => self.status = format!("Clipboard gagal: {error}"),
+            },
+            None => {
+                self.status =
+                    "Clipboard butuh jendela embedded aktif. Bukak aplikasi dhisik.".to_owned()
+            }
+        }
+    }
+
+    fn screenshot_window(&mut self, id: u64) {
+        let Some(window) = self.windows.iter().find(|window| window.id == id) else {
+            return;
+        };
+        let Some(frame) = &window.last_frame else {
+            self.status = "Screenshot durung isa: frame embedded durung teka".to_owned();
+            return;
+        };
+        let dir = std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Pictures"))
+            .unwrap_or_else(|| PathBuf::from("."));
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            self.status = format!("Screenshot gagal gawe folder: {error}");
+            return;
+        }
+        let safe_label: String = window
+            .label
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '-' })
+            .collect();
+        let path = dir.join(format!(
+            "orendex-{}-{}.png",
+            safe_label,
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        ));
+        match image::save_buffer(
+            &path,
+            &frame.rgba,
+            frame.width,
+            frame.height,
+            image::ColorType::Rgba8,
+        ) {
+            Ok(()) => self.status = format!("Screenshot disimpen: {}", path.display()),
+            Err(error) => self.status = format!("Screenshot gagal: {error}"),
+        }
+    }
+
+    fn send_file_to_phone(&mut self, path: PathBuf) {
+        let Some(serial) = self.serial.clone() else {
+            self.status = "HP belum tersambung, file ora dikirim".to_owned();
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_owned());
+        self.status = format!("Ngirim {name} menyang HP...");
+        let tx = self.bg_status_tx.clone();
+        std::thread::spawn(move || {
+            let remote_dir = "/sdcard/Download/OrenDex";
+            let _ = Command::new("adb")
+                .args(["-s", &serial, "shell", "mkdir", "-p", remote_dir])
+                .status();
+            let remote = format!("{remote_dir}/{name}");
+            let result = Command::new("adb")
+                .args(["-s", &serial, "push"])
+                .arg(&path)
+                .arg(&remote)
+                .output();
+            let message = match result {
+                Ok(output) if output.status.success() => {
+                    format!("File {name} wis dikirim menyang Download/OrenDex")
+                }
+                Ok(output) => format!(
+                    "Kirim file {name} gagal: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+                Err(error) => format!("Kirim file {name} gagal: {error}"),
+            };
+            let _ = tx.send(message);
+        });
     }
 
     fn ensure_textures(&mut self, ctx: &egui::Context) {
@@ -841,6 +1010,9 @@ enum Action {
     MinimizeWindow(u64),
     ToggleMaximizeWindow(u64),
     RetryWindow(u64),
+    ScreenshotWindow(u64),
+    ClipboardSend(bool),
+    ClipboardGet,
     CloseWindow(u64),
     FallbackWindow(u64),
     BootRetry,
@@ -881,6 +1053,31 @@ impl eframe::App for DexApp {
         }
         self.prune_running();
         self.poll_windows(ctx);
+        while let Ok(message) = self.bg_status_rx.try_recv() {
+            self.status = message;
+        }
+        let dropped: Vec<PathBuf> = ctx
+            .input(|input| input.raw.dropped_files.clone())
+            .into_iter()
+            .filter_map(|file| file.path)
+            .collect();
+        for path in dropped {
+            self.send_file_to_phone(path);
+        }
+        if self.last_perf.elapsed() >= Duration::from_secs(1) {
+            let elapsed = self.last_perf.elapsed().as_secs_f32().max(0.001);
+            self.fps = self.frames_count as f32 / elapsed;
+            self.frames_count = 0;
+            self.rss_mb = read_rss_mb();
+            self.last_perf = Instant::now();
+        }
+        if self.panel == Panel::Notifications
+            && self.companion_ok
+            && self.last_notif_refresh.elapsed() >= Duration::from_secs(15)
+        {
+            self.last_notif_refresh = Instant::now();
+            self.refresh_notifications();
+        }
         self.ensure_textures(ctx);
         if self.last_refresh.elapsed() > Duration::from_secs(30) {
             self.last_refresh = Instant::now();
@@ -991,6 +1188,9 @@ impl eframe::App for DexApp {
                         if ui.button("⚙").on_hover_text("Pengaturan").clicked() {
                             actions.push(Action::TogglePanel(Panel::Settings));
                         }
+                        if ui.button("📋").on_hover_text("Clipboard").clicked() {
+                            actions.push(Action::TogglePanel(Panel::Clipboard));
+                        }
                         if ui.button("♪").on_hover_text("Media").clicked() {
                             actions.push(Action::TogglePanel(Panel::Media));
                         }
@@ -1007,6 +1207,15 @@ impl eframe::App for DexApp {
                         if let Some(battery) = self.battery {
                             ui.label(RichText::new(format!("🔋 {battery}%")).color(Color32::WHITE));
                         }
+                        ui.label(
+                            RichText::new(format!("RAM {} MB", self.rss_mb))
+                                .small()
+                                .color(Color32::from_rgb(150, 190, 160)),
+                        )
+                        .on_hover_text(format!(
+                            "RAM proses OrenDex • {:.0} fps embedded",
+                            self.fps
+                        ));
                         ui.label(RichText::new(&self.model).color(Color32::from_rgb(190, 205, 225)));
                     });
                 });
@@ -1155,6 +1364,9 @@ impl DexApp {
                             if ui.button("↻ Coba lagi").clicked() {
                                 actions.push(Action::RetryWindow(window.id));
                             }
+                        }
+                        if ui.button("📷").on_hover_text("Screenshot jendela").clicked() {
+                            actions.push(Action::ScreenshotWindow(window.id));
                         }
                         if ui
                             .button("Fallback eksternal")
@@ -1457,6 +1669,10 @@ impl DexApp {
                     self.windows.len(),
                     self.external.len()
                 ));
+                ui.label(format!(
+                    "Performa OrenDex: RAM {} MB • {:.0} fps embedded",
+                    self.rss_mb, self.fps
+                ));
                 ui.separator();
                 if ui.button("Sambung Ulang Penuh").clicked() {
                     actions.push(Action::FullReconnect);
@@ -1656,6 +1872,55 @@ impl DexApp {
                         });
                     });
             }
+            Panel::Clipboard => {
+                let has_window = !self.windows.is_empty();
+                egui::Window::new("Clipboard")
+                    .anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -86.0])
+                    .fixed_size([460.0, 560.0])
+                    .resizable(false)
+                    .collapsible(false)
+                    .show(ctx, |ui| {
+                        if !has_window {
+                            ui.colored_label(
+                                Color32::from_rgb(255, 200, 140),
+                                "Clipboard liwat control socket scrcpy: bukak aplikasi embedded dhisik.",
+                            );
+                        }
+                        ui.label(RichText::new("Teks menyang HP").strong());
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.clipboard_text)
+                                .desired_rows(5)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Ketik utawa tempel teks ing kene..."),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Kirim menyang HP").clicked() {
+                                actions.push(Action::ClipboardSend(false));
+                            }
+                            if ui.button("Kirim + tempel").clicked() {
+                                actions.push(Action::ClipboardSend(true));
+                            }
+                        });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Clipboard saka HP").strong());
+                            if ui.button("Njupuk saka HP").clicked() {
+                                actions.push(Action::ClipboardGet);
+                            }
+                        });
+                        let mut received = self.clipboard_received.clone();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut received)
+                                .desired_rows(5)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Durung ana clipboard saka HP."),
+                        );
+                        if ui.button("Salin menyang clipboard laptop").clicked() {
+                            ctx.copy_text(self.clipboard_received.clone());
+                        }
+                        ui.small("Owah-owahan clipboard ing HP uga dikirim otomatis nalika jendela embedded aktif.");
+                    });
+            }
             Panel::Settings => self.show_settings(ctx, actions),
             Panel::Macro => self.show_macro(ctx, actions),
             Panel::Connection => self.show_connection(ctx, actions),
@@ -1712,6 +1977,11 @@ impl DexApp {
                     "Fallback eksternal otomatis bila embedded gagal",
                 );
                 ui.label("Embedded memakai input SDK scrcpy. UHID hanya berlaku pada fallback eksternal.");
+                ui.separator();
+                ui.heading("File, screenshot, clipboard");
+                ui.label("Seret file menyang jendela OrenDex kanggo ngirim menyang Download/OrenDex ing HP liwat ADB.");
+                ui.label("Tombol 📷 ing jendela embedded nyimpen screenshot PNG menyang folder Pictures.");
+                ui.label("Clipboard teks liwat panel 📋; butuh jendela embedded aktif.");
                 egui::ComboBox::from_label("Keyboard")
                     .selected_text(self.keyboard_mode.label())
                     .show_ui(ui, |ui| {
@@ -1934,6 +2204,9 @@ impl DexApp {
                 }
             }
             Action::RetryWindow(id) => self.restart_window(id),
+            Action::ScreenshotWindow(id) => self.screenshot_window(id),
+            Action::ClipboardSend(paste) => self.send_clipboard(paste),
+            Action::ClipboardGet => self.get_clipboard(),
             Action::CloseWindow(id) => self.close_window(id),
             Action::FallbackWindow(id) => {
                 if let Some(window) = self.windows.iter().find(|window| window.id == id) {
@@ -2265,6 +2538,22 @@ fn setting_bool(serial: &str, namespace: &str, key: &str) -> Option<bool> {
         "0" => Some(false),
         _ => None,
     })
+}
+
+fn parse_rss_mb(status: &str) -> u64 {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(|kb| kb / 1024)
+        .unwrap_or(0)
+}
+
+fn read_rss_mb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .map(|status| parse_rss_mb(&status))
+        .unwrap_or(0)
 }
 
 fn companion_get(path: &str) -> Option<String> {
@@ -2616,6 +2905,12 @@ mod tests {
         assert_eq!(filter_apps(&merged, "user").len(), 1);
         assert_eq!(filter_apps(&merged, "chrome").len(), 1);
         assert_eq!(filter_apps(&merged, "").len(), 3);
+    }
+
+    #[test]
+    fn parses_rss_mb() {
+        assert_eq!(parse_rss_mb("Name:\torendex\nVmRSS:\t  67584 kB\n"), 66);
+        assert_eq!(parse_rss_mb("ora ana"), 0);
     }
 
     #[test]
