@@ -1,0 +1,43 @@
+name: Build OrenDex
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  desktop:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test desktop
+        run: cargo test --release
+      - name: Build desktop
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: orendex-rust-linux-x64
+          path: target/release/orendex-rust
+
+  companion:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Build companion APK
+        working-directory: companion
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: orendex-companion-debug-apk
+          path: companion/app/build/outputs/apk/debug/app-debug.apk

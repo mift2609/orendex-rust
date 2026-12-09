@@ -1,0 +1,7 @@
+/target
+/companion/.gradle
+/companion/app/build
+/companion/build
+/local.properties
+*.iml
+.idea/

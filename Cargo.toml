@@ -1,0 +1,17 @@
+[package]
+name = "orendex-rust"
+version = "0.2.0"
+edition = "2021"
+description = "OrenDex: desktop ala Samsung DeX full Rust untuk Android lewat ADB dan scrcpy"
+license = "MIT"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+eframe = "0.29"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

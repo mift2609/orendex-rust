@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=OrenDex
+Comment=Desktop Android ala Samsung DeX
+Exec=orendex-rust
+Icon=phone
+Terminal=false
+Categories=Utility;RemoteAccess;
