@@ -60,7 +60,7 @@ public class CompanionService extends Service {
 
     private void serve() {
         try {
-            serverSocket = new ServerSocket(27183, 16, InetAddress.getByName("127.0.0.1"));
+            serverSocket = new ServerSocket(28741, 16, InetAddress.getByName("127.0.0.1"));
             while (running) {
                 Socket socket = serverSocket.accept();
                 new Thread(() -> handle(socket)).start();

@@ -28,7 +28,7 @@ public class MainActivity extends Activity {
         root.addView(title);
 
         TextView info = new TextView(this);
-        info.setText("Server lokal berjalan di 127.0.0.1:27183.\n\nBeri akses notifikasi agar panel notifikasi OrenDex di laptop dapat membaca notifikasi aktif. Data hanya dikirim lewat ADB forward lokal.");
+        info.setText("Server lokal berjalan di 127.0.0.1:28741.\n\nBeri akses notifikasi agar panel notifikasi OrenDex di laptop dapat membaca notifikasi aktif. Data hanya dikirim lewat ADB forward lokal.");
         info.setTextSize(17);
         info.setGravity(Gravity.CENTER);
         root.addView(info);

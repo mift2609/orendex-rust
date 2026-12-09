@@ -1,4 +1,7 @@
+mod embedded;
+
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, TextureHandle, Vec2};
+use embedded::{EmbeddedConfig, EmbeddedEvent, EmbeddedHandle};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -6,7 +9,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const COMPANION_PORT: u16 = 27183;
+const COMPANION_PORT: u16 = 28741;
 
 #[derive(Clone, Debug)]
 struct AndroidApp {
@@ -24,10 +27,25 @@ struct PhoneNotification {
     time: String,
 }
 
-struct RunningApp {
+struct ExternalApp {
     package: String,
     label: String,
     child: Child,
+}
+
+struct EmbeddedWindow {
+    id: u64,
+    key: String,
+    label: String,
+    app: Option<AndroidApp>,
+    virtual_display: bool,
+    handle: Option<EmbeddedHandle>,
+    texture: Option<TextureHandle>,
+    display_size: (u32, u32),
+    status: String,
+    error: Option<String>,
+    minimized: bool,
+    fallback_started: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,6 +57,7 @@ enum Panel {
     Media,
     Settings,
     Macro,
+    Connection,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,7 +95,19 @@ struct DexApp {
     search: String,
     panel: Panel,
     status: String,
-    running: Vec<RunningApp>,
+    windows: Vec<EmbeddedWindow>,
+    external: Vec<ExternalApp>,
+    next_window_id: u64,
+    active_window: Option<u64>,
+    focus_request: Option<u64>,
+    auto_fallback: bool,
+    boot_ready: bool,
+    boot_pending: bool,
+    boot_error: Option<String>,
+    adb_status: String,
+    companion_status: String,
+    embedded_status: String,
+    forgotten_serial: Option<String>,
     textures: HashMap<String, TextureHandle>,
     last_refresh: Instant,
     wifi_address: String,
@@ -106,7 +137,7 @@ struct DexApp {
 
 impl DexApp {
     fn new() -> Self {
-        let mut app = Self {
+        let app = Self {
             devices: Vec::new(),
             serial: None,
             model: "Android".to_owned(),
@@ -117,7 +148,19 @@ impl DexApp {
             search: String::new(),
             panel: Panel::None,
             status: "Mencari HP lewat ADB...".to_owned(),
-            running: Vec::new(),
+            windows: Vec::new(),
+            external: Vec::new(),
+            next_window_id: 1,
+            active_window: None,
+            focus_request: None,
+            auto_fallback: false,
+            boot_ready: false,
+            boot_pending: true,
+            boot_error: None,
+            adb_status: "Menunggu pemeriksaan ADB...".to_owned(),
+            companion_status: "Menunggu companion service...".to_owned(),
+            embedded_status: "Menunggu embedded display...".to_owned(),
+            forgotten_serial: None,
             textures: HashMap::new(),
             last_refresh: Instant::now(),
             wifi_address: String::new(),
@@ -144,14 +187,189 @@ impl DexApp {
             macro_y2: 600,
             macro_value: "KEYCODE_SPACE".to_owned(),
         };
-        app.refresh_devices();
-        app.refresh();
         app
+    }
+
+
+    fn start_companion(&mut self, serial: &str) -> bool {
+        let installed = adb_shell(serial, &["pm", "path", "com.qiiin.orendex"])
+            .is_some_and(|output| output.contains("package:"));
+        if !installed {
+            self.companion_status = "Companion belum terpasang; memakai fallback ADB".to_owned();
+            return false;
+        }
+        let _ = command_output(
+            "adb",
+            &[
+                "-s",
+                serial,
+                "forward",
+                "--remove",
+                &format!("tcp:{COMPANION_PORT}"),
+            ],
+        );
+        // Try the service first so reconnect does not need to foreground the
+        // companion UI. If Android rejects it because the service is not
+        // exported, MainActivity is the reliable public entry point.
+        let _ = adb_shell(
+            serial,
+            &[
+                "am",
+                "startservice",
+                "-n",
+                "com.qiiin.orendex/.CompanionService",
+            ],
+        );
+        let forwarded = command_output(
+            "adb",
+            &[
+                "-s",
+                serial,
+                "forward",
+                &format!("tcp:{COMPANION_PORT}"),
+                &format!("tcp:{COMPANION_PORT}"),
+            ],
+        )
+        .is_some();
+        if !forwarded {
+            self.companion_status = format!("ADB forward companion {COMPANION_PORT} gagal");
+            return false;
+        }
+        for attempt in 0..10 {
+            if companion_get("/health").is_some_and(|body| body.trim() == "ok") {
+                self.companion_status =
+                    format!("Companion service terhubung • HTTP/ADB forward {COMPANION_PORT}");
+                return true;
+            }
+            if attempt == 2 {
+                let _ = adb_shell(
+                    serial,
+                    &["am", "start", "-n", "com.qiiin.orendex/.MainActivity"],
+                );
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        self.companion_status =
+            format!("Companion terpasang tetapi HTTP {COMPANION_PORT} belum menjawab");
+        false
+    }
+
+    fn attempt_boot(&mut self) {
+        self.boot_error = None;
+        self.adb_status = "Memeriksa device ADB...".to_owned();
+        self.refresh_devices();
+        let Some(serial) = self.serial.clone() else {
+            self.adb_status = "Device ADB belum ditemukan".to_owned();
+            self.companion_status = "Companion belum dapat dimulai".to_owned();
+            self.embedded_status = "Embedded display menunggu device".to_owned();
+            self.boot_error = Some(
+                "HP belum terbaca ADB. Sambungkan kabel/Wi-Fi, aktifkan USB debugging, lalu coba lagi."
+                    .to_owned(),
+            );
+            return;
+        };
+        self.adb_status = format!("ADB terhubung • {serial}");
+        let companion_ready = self.start_companion(&serial);
+        self.refresh();
+        if companion_ready {
+            self.companion_status =
+                format!("Companion service terhubung • HTTP/ADB forward {COMPANION_PORT}");
+        }
+        match embedded::prerequisite_status() {
+            Ok(status) => {
+                self.embedded_status = status;
+                self.boot_ready = true;
+                self.status = format!(
+                    "{} siap • {} aplikasi • companion {}",
+                    self.model,
+                    self.apps.len(),
+                    if self.companion_ok { "aktif" } else { "fallback ADB" }
+                );
+            }
+            Err(error) => {
+                self.embedded_status = error.clone();
+                self.boot_error = Some(error);
+            }
+        }
+    }
+
+    fn stop_all_sessions(&mut self) {
+        for mut window in self.windows.drain(..) {
+            if let Some(handle) = &mut window.handle {
+                handle.stop();
+            }
+        }
+        for mut external in self.external.drain(..) {
+            let _ = external.child.kill();
+            let _ = external.child.wait();
+        }
+        self.active_window = None;
+        self.focus_request = None;
+    }
+
+    fn full_reconnect(&mut self) {
+        self.stop_all_sessions();
+        if let Some(serial) = self.serial.clone() {
+            let _ = command_output(
+                "adb",
+                &[
+                    "-s",
+                    &serial,
+                    "forward",
+                    "--remove",
+                    &format!("tcp:{COMPANION_PORT}"),
+                ],
+            );
+        }
+        self.forgotten_serial = None;
+        self.apps.clear();
+        self.notifications.clear();
+        self.textures.clear();
+        self.companion_ok = false;
+        self.boot_ready = false;
+        self.boot_pending = true;
+        self.panel = Panel::None;
+        self.status = "Sambung ulang penuh...".to_owned();
+    }
+
+    fn forget_device(&mut self) {
+        self.stop_all_sessions();
+        if let Some(serial) = self.serial.clone() {
+            let _ = command_output(
+                "adb",
+                &[
+                    "-s",
+                    &serial,
+                    "forward",
+                    "--remove",
+                    &format!("tcp:{COMPANION_PORT}"),
+                ],
+            );
+            self.forgotten_serial = Some(serial);
+        }
+        self.serial = None;
+        self.devices.clear();
+        self.apps.clear();
+        self.notifications.clear();
+        self.textures.clear();
+        self.companion_ok = false;
+        self.boot_ready = false;
+        self.boot_pending = false;
+        self.adb_status = "Device diputuskan dan dilupakan".to_owned();
+        self.companion_status = "Companion terputus".to_owned();
+        self.embedded_status = "Embedded display terputus".to_owned();
+        self.boot_error = Some(
+            "Device dilupakan. Tekan Sambung Ulang Penuh untuk menghubungkannya lagi.".to_owned(),
+        );
+        self.panel = Panel::None;
     }
 
     fn refresh_devices(&mut self) {
         let output = command_output("adb", &["devices"]).unwrap_or_default();
-        self.devices = parse_devices(&output);
+        self.devices = parse_devices(&output)
+            .into_iter()
+            .filter(|device| Some(device) != self.forgotten_serial.as_ref())
+            .collect();
         if let Ok(serial) = std::env::var("ORENDEX_SERIAL") {
             if self.devices.iter().any(|d| d == &serial) {
                 self.serial = Some(serial);
@@ -299,16 +517,16 @@ impl DexApp {
         args
     }
 
-    fn spawn_scrcpy(&mut self, key: &str, label: &str, app: Option<&AndroidApp>, virtual_display: bool) {
-        if self.running.iter().any(|running| running.package == key) {
-            self.status = format!("{label} sudah jalan");
+    fn spawn_external(&mut self, key: &str, label: &str, app: Option<&AndroidApp>, virtual_display: bool) {
+        if self.external.iter().any(|running| running.package == key) {
+            self.status = format!("Fallback eksternal {label} sudah jalan");
             return;
         }
         let Some(serial) = self.serial.clone() else {
             self.status = "HP belum tersambung".to_owned();
             return;
         };
-        let title = format!("OrenDex - {label}");
+        let title = format!("OrenDex fallback eksternal - {label}");
         let args = self.scrcpy_args(&serial, &title, app, virtual_display);
         match Command::new("scrcpy")
             .args(&args)
@@ -318,19 +536,62 @@ impl DexApp {
             .spawn()
         {
             Ok(child) => {
-                self.status = format!("Membuka {label}...");
-                self.running.push(RunningApp {
+                self.status = format!("Fallback eksternal scrcpy dibuka untuk {label}");
+                self.external.push(ExternalApp {
                     package: key.to_owned(),
                     label: label.to_owned(),
                     child,
                 });
             }
-            Err(error) => self.status = format!("Gagal membuka {label}: {error}"),
+            Err(error) => self.status = format!("Fallback eksternal gagal membuka {label}: {error}"),
         }
     }
 
+    fn launch_embedded(&mut self, key: &str, label: &str, app: Option<AndroidApp>, virtual_display: bool) {
+        if let Some(window) = self.windows.iter_mut().find(|window| window.key == key) {
+            window.minimized = false;
+            self.active_window = Some(window.id);
+            self.status = format!("{label} sudah terbuka di dalam OrenDex");
+            return;
+        }
+        let Some(serial) = self.serial.clone() else {
+            self.status = "HP belum tersambung".to_owned();
+            return;
+        };
+        let (width, height) = self.resolution();
+        let control_enabled =
+            self.keyboard_mode != InputMode::Disabled || self.mouse_mode != InputMode::Disabled;
+        let handle = EmbeddedHandle::start(EmbeddedConfig {
+            serial,
+            package: app.as_ref().map(|app| app.package.clone()),
+            virtual_display,
+            width,
+            height,
+            dpi: self.dpi,
+            control_enabled,
+        });
+        let id = self.next_window_id;
+        self.next_window_id += 1;
+        self.windows.push(EmbeddedWindow {
+            id,
+            key: key.to_owned(),
+            label: label.to_owned(),
+            app,
+            virtual_display,
+            handle: Some(handle),
+            texture: None,
+            display_size: if virtual_display { (width, height) } else { (1080, 1920) },
+            status: "Menyiapkan jendela embedded...".to_owned(),
+            error: None,
+            minimized: false,
+            fallback_started: false,
+        });
+        self.active_window = Some(id);
+        self.status = format!("Membuka {label} di dalam OrenDex...");
+    }
+
     fn launch_app(&mut self, app: &AndroidApp) {
-        self.spawn_scrcpy(&app.package.clone(), &app.label.clone(), Some(app), true);
+        self.launch_embedded(&app.package.clone(), &app.label.clone(), Some(app.clone()), true);
     }
 
     fn adb_spawn(&mut self, args: Vec<String>, message: &str) {
@@ -357,15 +618,128 @@ impl DexApp {
     }
 
     fn keyevent(&mut self, code: &str) {
+        if let Some(id) = self.active_window {
+            if let Some(window) = self.windows.iter().find(|window| window.id == id) {
+                if let Some(handle) = &window.handle {
+                    let message = match code {
+                        "KEYCODE_BACK" => Some(embedded::back_message(0)),
+                        _ => android_keycode(code).map(|keycode| {
+                            embedded::keycode_message(0, keycode, 0)
+                        }),
+                    };
+                    if let Some(message) = message {
+                        let down = handle.send_control(message);
+                        let up = match code {
+                            "KEYCODE_BACK" => handle.send_control(embedded::back_message(1)),
+                            _ => android_keycode(code)
+                                .map(|keycode| handle.send_control(embedded::keycode_message(1, keycode, 0)))
+                                .unwrap_or(Ok(())),
+                        };
+                        if down.is_ok() && up.is_ok() {
+                            self.status = format!("Tombol {code} dikirim ke jendela embedded");
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         self.shell_spawn(&["input", "keyevent", code], &format!("Tombol {code} dikirim"));
     }
 
     fn prune_running(&mut self) {
-        self.running.retain_mut(|running| match running.child.try_wait() {
+        self.external.retain_mut(|running| match running.child.try_wait() {
             Ok(Some(_)) => false,
             Ok(None) => true,
             Err(_) => false,
         });
+    }
+
+    fn poll_windows(&mut self, ctx: &egui::Context) {
+        let mut fallback_requests: Vec<(String, String, Option<AndroidApp>, bool)> = Vec::new();
+        for window in &mut self.windows {
+            let Some(handle) = &window.handle else { continue };
+            while let Ok(event) = handle.event_rx.try_recv() {
+                match event {
+                    EmbeddedEvent::Status(status) => {
+                        window.status = status.clone();
+                        self.embedded_status = status;
+                    }
+                    EmbeddedEvent::Size(width, height) => {
+                        window.display_size = (width, height);
+                        window.status = format!("Embedded aktif {width}x{height}");
+                    }
+                    EmbeddedEvent::Error(error) => {
+                        window.error = Some(error.clone());
+                        window.status = "Embedded gagal".to_owned();
+                        self.embedded_status = format!("Embedded gagal: {error}");
+                        if self.auto_fallback && !window.fallback_started {
+                            window.fallback_started = true;
+                            fallback_requests.push((
+                                window.key.clone(),
+                                window.label.clone(),
+                                window.app.clone(),
+                                window.virtual_display,
+                            ));
+                        }
+                    }
+                    EmbeddedEvent::Ended(status) => {
+                        if window.error.is_none() {
+                            window.status = status;
+                        }
+                    }
+                }
+            }
+            let mut latest = None;
+            while let Ok(frame) = handle.frame_rx.try_recv() {
+                latest = Some(frame);
+            }
+            if let Some(frame) = latest {
+                window.display_size = (frame.width, frame.height);
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [frame.width as usize, frame.height as usize],
+                    &frame.rgba,
+                );
+                if let Some(texture) = &mut window.texture {
+                    if texture.size() == [frame.width as usize, frame.height as usize] {
+                        texture.set(image, egui::TextureOptions::LINEAR);
+                    } else {
+                        *texture = ctx.load_texture(
+                            format!("embedded-{}", window.id),
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        );
+                    }
+                } else {
+                    window.texture = Some(ctx.load_texture(
+                        format!("embedded-{}", window.id),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+                if window.error.is_none() {
+                    window.status = format!(
+                        "Embedded aktif {}x{}",
+                        frame.width, frame.height
+                    );
+                }
+            }
+        }
+        for (key, label, app, virtual_display) in fallback_requests {
+            self.spawn_external(&key, &label, app.as_ref(), virtual_display);
+        }
+    }
+
+    fn close_window(&mut self, id: u64) {
+        if let Some(index) = self.windows.iter().position(|window| window.id == id) {
+            let mut window = self.windows.remove(index);
+            if let Some(handle) = &mut window.handle {
+                handle.stop();
+            }
+            if self.active_window == Some(id) {
+                self.active_window = self.windows.last().map(|window| window.id);
+            }
+            self.status = format!("Jendela {} ditutup", window.label);
+        }
     }
 
     fn ensure_textures(&mut self, ctx: &egui::Context) {
@@ -407,24 +781,52 @@ enum Action {
     SaveMacro,
     LoadMacro(usize),
     RunMacro,
+    FocusWindow(u64),
+    MinimizeWindow(u64),
+    CloseWindow(u64),
+    FallbackWindow(u64),
+    BootRetry,
+    BootEnterDesktop,
+    FullReconnect,
+    ForgetDevice,
 }
 
 impl eframe::App for DexApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.boot_ready {
+            let mut actions = Vec::new();
+            self.show_boot_screen(ctx, &mut actions);
+            for action in actions {
+                self.handle_action(action);
+            }
+            if self.boot_pending {
+                self.boot_pending = false;
+                self.attempt_boot();
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
         self.prune_running();
+        self.poll_windows(ctx);
         self.ensure_textures(ctx);
         if self.last_refresh.elapsed() > Duration::from_secs(30) {
             self.last_refresh = Instant::now();
             self.refresh_battery();
         }
-        ctx.request_repaint_after(Duration::from_secs(1));
+        if self.windows.is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
 
         let pinned = self.pinned_apps();
-        let running: Vec<(String, String)> = self
-            .running
+        let running: Vec<(u64, String, bool)> = self
+            .windows
             .iter()
-            .map(|app| (app.package.clone(), app.label.clone()))
+            .map(|window| (window.id, window.label.clone(), window.minimized))
             .collect();
+        let external_running: Vec<String> =
+            self.external.iter().map(|app| app.label.clone()).collect();
         let mut actions: Vec<Action> = Vec::new();
 
         egui::TopBottomPanel::bottom("taskbar")
@@ -458,10 +860,29 @@ impl eframe::App for DexApp {
                             actions.push(Action::Launch(app.clone()));
                         }
                     }
-                    if !running.is_empty() {
+                    if !running.is_empty() || !external_running.is_empty() {
                         ui.separator();
-                        for (_, label) in &running {
-                            let _ = ui.add_sized([76.0, 42.0], egui::Button::new(label));
+                        for (id, label, minimized) in &running {
+                            let text = if *minimized {
+                                format!("▁ {label}")
+                            } else {
+                                label.clone()
+                            };
+                            if ui
+                                .add_sized([92.0, 42.0], egui::Button::new(text))
+                                .on_hover_text("Fokuskan jendela embedded")
+                                .clicked()
+                            {
+                                actions.push(Action::FocusWindow(*id));
+                            }
+                        }
+                        for label in &external_running {
+                            let _ = ui
+                                .add_sized(
+                                    [104.0, 42.0],
+                                    egui::Button::new(format!("↗ {label}")),
+                                )
+                                .on_hover_text("Fallback scrcpy eksternal");
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -471,6 +892,13 @@ impl eframe::App for DexApp {
                             .clicked()
                         {
                             actions.push(Action::TogglePanel(Panel::Notifications));
+                        }
+                        if ui
+                            .button("🔌")
+                            .on_hover_text("Pengelola sambungan")
+                            .clicked()
+                        {
+                            actions.push(Action::TogglePanel(Panel::Connection));
                         }
                         if ui.button("⚙").on_hover_text("Pengaturan").clicked() {
                             actions.push(Action::TogglePanel(Panel::Settings));
@@ -572,6 +1000,7 @@ impl eframe::App for DexApp {
                 });
             });
 
+        self.show_embedded_windows(ctx, &mut actions);
         self.show_panel(ctx, &mut actions);
         for action in actions {
             self.handle_action(action);
@@ -580,6 +1009,334 @@ impl eframe::App for DexApp {
 }
 
 impl DexApp {
+
+    fn show_embedded_windows(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let fullscreen = self.fullscreen;
+        let mouse_enabled = self.mouse_mode != InputMode::Disabled;
+        let keyboard_enabled = self.keyboard_mode != InputMode::Disabled;
+        for window in &mut self.windows {
+            if window.minimized {
+                continue;
+            }
+            let mut open = true;
+            let aspect = window.display_size.0 as f32 / window.display_size.1.max(1) as f32;
+            let default_size = if fullscreen {
+                [1280.0, 760.0]
+            } else if aspect >= 1.0 {
+                [960.0, 600.0]
+            } else {
+                [460.0, 760.0]
+            };
+            let response = egui::Window::new(&window.label)
+                .id(egui::Id::new(("orendex-embedded", window.id)))
+                .open(&mut open)
+                .resizable(true)
+                .collapsible(false)
+                .default_size(default_size)
+                .min_size([420.0, 300.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("−").on_hover_text("Minimalkan").clicked() {
+                            actions.push(Action::MinimizeWindow(window.id));
+                        }
+                        if ui
+                            .button("Fallback eksternal")
+                            .on_hover_text("Buka scrcpy eksternal secara eksplisit")
+                            .clicked()
+                        {
+                            actions.push(Action::FallbackWindow(window.id));
+                        }
+                        ui.label(RichText::new(&window.status).small());
+                    });
+                    if let Some(error) = &window.error {
+                        ui.colored_label(Color32::from_rgb(255, 150, 150), error);
+                        ui.label("Embedded gagal. Gunakan tombol Fallback eksternal bila tetap ingin membuka scrcpy terpisah.");
+                    }
+                    let available = ui.available_size();
+                    let available = Vec2::new(available.x.max(320.0), available.y.max(220.0));
+                    let mut size = available;
+                    if size.x / size.y > aspect {
+                        size.x = size.y * aspect;
+                    } else {
+                        size.y = size.x / aspect;
+                    }
+                    let (rect, response) =
+                        ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                    if let Some(texture) = &window.texture {
+                        ui.painter().image(
+                            texture.id(),
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        ui.painter().rect_filled(rect, 8.0, Color32::from_rgb(8, 14, 26));
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            if window.error.is_some() {
+                                "Embedded gagal"
+                            } else {
+                                "Menunggu frame Android..."
+                            },
+                            egui::FontId::proportional(18.0),
+                            Color32::WHITE,
+                        );
+                    }
+
+                    if response.clicked() || response.drag_started() {
+                        actions.push(Action::FocusWindow(window.id));
+                    }
+                    if mouse_enabled {
+                        if let Some(handle) = &window.handle {
+                            let pointer = response.interact_pointer_pos();
+                            if let Some(pointer) = pointer {
+                                if let Some((x, y)) = embedded::map_coordinate(
+                                    (pointer.x, pointer.y),
+                                    (rect.min.x, rect.min.y),
+                                    (rect.width(), rect.height()),
+                                    window.display_size,
+                                ) {
+                                    if response.drag_started() {
+                                        let _ = handle.send_control(embedded::touch_message(
+                                            0,
+                                            x,
+                                            y,
+                                            window.display_size.0,
+                                            window.display_size.1,
+                                            1,
+                                        ));
+                                    } else if response.dragged() {
+                                        let _ = handle.send_control(embedded::touch_message(
+                                            2,
+                                            x,
+                                            y,
+                                            window.display_size.0,
+                                            window.display_size.1,
+                                            1,
+                                        ));
+                                    }
+                                    if response.drag_stopped() {
+                                        let _ = handle.send_control(embedded::touch_message(
+                                            1,
+                                            x,
+                                            y,
+                                            window.display_size.0,
+                                            window.display_size.1,
+                                            0,
+                                        ));
+                                    }
+                                }
+                            }
+                            if response.hovered() {
+                                let scroll = ctx.input(|input| input.smooth_scroll_delta);
+                                if scroll.x.abs() > 0.1 || scroll.y.abs() > 0.1 {
+                                    if let Some(pointer) = ctx.pointer_hover_pos() {
+                                        if let Some((x, y)) = embedded::map_coordinate(
+                                            (pointer.x, pointer.y),
+                                            (rect.min.x, rect.min.y),
+                                            (rect.width(), rect.height()),
+                                            window.display_size,
+                                        ) {
+                                            let _ = handle.send_control(embedded::scroll_message(
+                                                x,
+                                                y,
+                                                window.display_size.0,
+                                                window.display_size.1,
+                                                scroll.x / 40.0,
+                                                scroll.y / 40.0,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            if let Some(inner) = response {
+                if inner.response.clicked() {
+                    actions.push(Action::FocusWindow(window.id));
+                }
+            }
+            if !open {
+                actions.push(Action::CloseWindow(window.id));
+            }
+        }
+
+        if keyboard_enabled && self.panel == Panel::None {
+            if let Some(active_id) = self.active_window {
+                if let Some(window) = self.windows.iter().find(|window| window.id == active_id) {
+                    if !window.minimized {
+                        if let Some(handle) = &window.handle {
+                            let events = ctx.input(|input| input.events.clone());
+                            for event in events {
+                                match event {
+                                    egui::Event::Text(text) => {
+                                        if !text.is_empty() {
+                                            let _ = handle.send_control(embedded::text_message(&text));
+                                        }
+                                    }
+                                    egui::Event::Key {
+                                        key,
+                                        pressed,
+                                        modifiers,
+                                        ..
+                                    } => {
+                                        if let Some(keycode) = egui_key_to_android(key) {
+                                            let mut meta = 0;
+                                            if modifiers.shift {
+                                                meta |= 1 | 64;
+                                            }
+                                            if modifiers.ctrl {
+                                                meta |= 4096;
+                                            }
+                                            if modifiers.alt {
+                                                meta |= 2 | 16;
+                                            }
+                                            let _ = handle.send_control(embedded::keycode_message(
+                                                if pressed { 0 } else { 1 },
+                                                keycode,
+                                                meta,
+                                            ));
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(id) = self.focus_request.take() {
+            ctx.memory_mut(|memory| {
+                memory.areas_mut().move_to_top(egui::LayerId::new(
+                    egui::Order::Middle,
+                    egui::Id::new(("orendex-embedded", id)),
+                ));
+            });
+        }
+    }
+
+
+    fn show_boot_screen(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(Color32::from_rgb(7, 42, 92)))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let painter = ui.painter();
+                painter.rect_filled(rect, 0.0, Color32::from_rgb(7, 42, 92));
+                painter.circle_filled(
+                    egui::pos2(rect.right() - 160.0, rect.top() + 110.0),
+                    300.0,
+                    Color32::from_rgba_unmultiplied(24, 112, 220, 100),
+                );
+                painter.circle_filled(
+                    egui::pos2(rect.left() + 220.0, rect.bottom() - 60.0),
+                    340.0,
+                    Color32::from_rgba_unmultiplied(249, 115, 22, 55),
+                );
+                ui.vertical_centered(|ui| {
+                    ui.add_space((rect.height() * 0.18).max(70.0));
+                    ui.label(
+                        RichText::new("OrenDex")
+                            .size(56.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.label(
+                        RichText::new("Menyiapkan desktop Android embedded")
+                            .size(18.0)
+                            .color(Color32::from_rgb(190, 220, 255)),
+                    );
+                    ui.add_space(34.0);
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(5, 22, 48, 220))
+                        .rounding(Rounding::same(16.0))
+                        .inner_margin(egui::Margin::same(22.0))
+                        .show(ui, |ui| {
+                            ui.set_width(620.0);
+                            for (label, status) in [
+                                ("ADB / Device", &self.adb_status),
+                                ("Companion Service", &self.companion_status),
+                                ("Embedded Display", &self.embedded_status),
+                            ] {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(label)
+                                            .strong()
+                                            .color(Color32::from_rgb(147, 197, 253)),
+                                    );
+                                    ui.label(RichText::new(status).color(Color32::WHITE));
+                                });
+                                ui.add_space(10.0);
+                            }
+                            if self.boot_pending {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Menghubungkan otomatis...");
+                                });
+                            }
+                            if let Some(error) = &self.boot_error {
+                                ui.colored_label(Color32::from_rgb(255, 170, 170), error);
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button("Coba lagi").clicked() {
+                                        actions.push(Action::BootRetry);
+                                    }
+                                    if ui.button("Sambung Ulang Penuh").clicked() {
+                                        actions.push(Action::FullReconnect);
+                                    }
+                                    if ui.button("Masuk desktop").clicked() {
+                                        actions.push(Action::BootEnterDesktop);
+                                    }
+                                });
+                            }
+                        });
+                });
+            });
+    }
+
+    fn show_connection(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        egui::Window::new("Pengelola sambungan")
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -86.0])
+            .fixed_size([500.0, 520.0])
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.heading(&self.model);
+                ui.label(format!(
+                    "Device: {}",
+                    self.serial.as_deref().unwrap_or("belum tersambung")
+                ));
+                ui.separator();
+                ui.label(RichText::new("Companion / Android Application").strong());
+                ui.label(&self.companion_status);
+                ui.label(format!(
+                    "HTTP lokal melalui ADB forward tcp:{COMPANION_PORT}"
+                ));
+                ui.add_space(10.0);
+                ui.label(RichText::new("Embedded Display / scrcpy-server").strong());
+                ui.label(&self.embedded_status);
+                ui.label(format!(
+                    "Sesi embedded aktif: {} • fallback eksternal: {}",
+                    self.windows.len(),
+                    self.external.len()
+                ));
+                ui.separator();
+                if ui.button("Sambung Ulang Penuh").clicked() {
+                    actions.push(Action::FullReconnect);
+                }
+                if ui.button("Putuskan / Lupakan Device").clicked() {
+                    actions.push(Action::ForgetDevice);
+                }
+                ui.label(
+                    "Sambung ulang membersihkan forward/session lama, memulai companion, forward ulang, lalu refresh aplikasi dan notifikasi.",
+                );
+            });
+    }
+
     fn show_panel(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
         match self.panel {
             Panel::None => {}
@@ -704,6 +1461,7 @@ impl DexApp {
             }
             Panel::Settings => self.show_settings(ctx, actions),
             Panel::Macro => self.show_macro(ctx, actions),
+            Panel::Connection => self.show_connection(ctx, actions),
         }
     }
 
@@ -750,8 +1508,13 @@ impl DexApp {
                         }
                     });
                 ui.add(egui::Slider::new(&mut self.dpi, 120..=360).text("DPI"));
-                ui.checkbox(&mut self.fullscreen, "Fullscreen");
-                ui.checkbox(&mut self.audio, "Audio aplikasi");
+                ui.checkbox(&mut self.fullscreen, "Jendela embedded besar");
+                ui.checkbox(&mut self.audio, "Audio hanya fallback eksternal");
+                ui.checkbox(
+                    &mut self.auto_fallback,
+                    "Fallback eksternal otomatis bila embedded gagal",
+                );
+                ui.label("Embedded memakai input SDK scrcpy. UHID hanya berlaku pada fallback eksternal.");
                 egui::ComboBox::from_label("Keyboard")
                     .selected_text(self.keyboard_mode.label())
                     .show_ui(ui, |ui| {
@@ -845,9 +1608,15 @@ impl DexApp {
                 }
             }
             Action::Refresh => self.refresh(),
-            Action::Mirror => self.spawn_scrcpy("__mirror__", "Mirror HP", None, false),
-            Action::Desktop => self.spawn_scrcpy("__desktop__", "Desktop virtual", None, true),
+            Action::Mirror => self.launch_embedded("__mirror__", "Mirror HP", None, false),
+            Action::Desktop => self.launch_embedded("__desktop__", "Desktop virtual", None, true),
             Action::SelectDevice(device) => {
+                for mut window in self.windows.drain(..) {
+                    if let Some(handle) = &mut window.handle {
+                        handle.stop();
+                    }
+                }
+                self.active_window = None;
                 self.serial = Some(device);
                 self.apps.clear();
                 self.textures.clear();
@@ -926,6 +1695,46 @@ impl DexApp {
                 }
             }
             Action::RunMacro => self.run_macro(),
+            Action::BootRetry => {
+                self.boot_error = None;
+                self.boot_pending = true;
+            }
+            Action::BootEnterDesktop => {
+                self.boot_ready = true;
+                self.boot_error = None;
+            }
+            Action::FullReconnect => self.full_reconnect(),
+            Action::ForgetDevice => self.forget_device(),
+            Action::FocusWindow(id) => {
+                if let Some(window) = self.windows.iter_mut().find(|window| window.id == id) {
+                    window.minimized = false;
+                    self.active_window = Some(id);
+                    self.focus_request = Some(id);
+                }
+            }
+            Action::MinimizeWindow(id) => {
+                if let Some(window) = self.windows.iter_mut().find(|window| window.id == id) {
+                    window.minimized = true;
+                    if self.active_window == Some(id) {
+                        self.active_window = self
+                            .windows
+                            .iter()
+                            .rev()
+                            .find(|window| !window.minimized)
+                            .map(|window| window.id);
+                    }
+                }
+            }
+            Action::CloseWindow(id) => self.close_window(id),
+            Action::FallbackWindow(id) => {
+                if let Some(window) = self.windows.iter().find(|window| window.id == id) {
+                    let key = window.key.clone();
+                    let label = window.label.clone();
+                    let app = window.app.clone();
+                    let virtual_display = window.virtual_display;
+                    self.spawn_external(&key, &label, app.as_ref(), virtual_display);
+                }
+            }
         }
     }
 
@@ -1001,6 +1810,41 @@ impl DexApp {
         });
         self.status = "Macro berjalan".to_owned();
     }
+}
+
+
+fn android_keycode(code: &str) -> Option<i32> {
+    Some(match code {
+        "KEYCODE_HOME" => 3,
+        "KEYCODE_BACK" => 4,
+        "KEYCODE_APP_SWITCH" => 187,
+        "KEYCODE_MEDIA_PLAY_PAUSE" => 85,
+        "KEYCODE_MEDIA_NEXT" => 87,
+        "KEYCODE_MEDIA_PREVIOUS" => 88,
+        "KEYCODE_VOLUME_UP" => 24,
+        "KEYCODE_VOLUME_DOWN" => 25,
+        "KEYCODE_VOLUME_MUTE" => 164,
+        _ => return None,
+    })
+}
+
+fn egui_key_to_android(key: egui::Key) -> Option<i32> {
+    Some(match key {
+        egui::Key::ArrowUp => 19,
+        egui::Key::ArrowDown => 20,
+        egui::Key::ArrowLeft => 21,
+        egui::Key::ArrowRight => 22,
+        egui::Key::Enter => 66,
+        egui::Key::Escape => 4,
+        egui::Key::Backspace => 67,
+        egui::Key::Delete => 112,
+        egui::Key::Tab => 61,
+        egui::Key::Home => 122,
+        egui::Key::End => 123,
+        egui::Key::PageUp => 92,
+        egui::Key::PageDown => 93,
+        _ => return None,
+    })
 }
 
 fn quick_row(ui: &mut egui::Ui, label: &str, state: Option<bool>, kind: &'static str, actions: &mut Vec<Action>) {

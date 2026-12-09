@@ -1,0 +1,1068 @@
+use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_PACKET_SIZE: usize = 16 * 1024 * 1024;
+const DEVICE_META_SIZE: usize = 64;
+
+#[derive(Clone, Debug)]
+pub struct EmbeddedConfig {
+    pub serial: String,
+    pub package: Option<String>,
+    pub virtual_display: bool,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+    pub control_enabled: bool,
+}
+
+#[derive(Debug)]
+pub struct EmbeddedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub enum EmbeddedEvent {
+    Status(String),
+    Size(u32, u32),
+    Error(String),
+    Ended(String),
+}
+
+#[derive(Default)]
+struct Shared {
+    sockets: Mutex<Vec<TcpStream>>,
+    children: Mutex<Vec<Child>>,
+    server_log: Mutex<VecDeque<String>>,
+    serial: Mutex<Option<String>>,
+    scid: Mutex<Option<u32>>,
+}
+
+impl Shared {
+    fn add_socket(&self, socket: &TcpStream) {
+        if let Ok(clone) = socket.try_clone() {
+            if let Ok(mut sockets) = self.sockets.lock() {
+                sockets.push(clone);
+            }
+        }
+    }
+
+    fn add_child(&self, child: Child) {
+        if let Ok(mut children) = self.children.lock() {
+            children.push(child);
+        }
+    }
+
+    fn kill_children(&self) {
+        if let Ok(mut children) = self.children.lock() {
+            for child in children.iter_mut() {
+                let _ = child.kill();
+            }
+            for child in children.iter_mut() {
+                let _ = child.wait();
+            }
+            children.clear();
+        }
+    }
+
+    fn shutdown_sockets(&self) {
+        if let Ok(sockets) = self.sockets.lock() {
+            for socket in sockets.iter() {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    fn push_log(&self, line: String) {
+        if let Ok(mut log) = self.server_log.lock() {
+            if log.len() >= 24 {
+                log.pop_front();
+            }
+            log.push_back(line);
+        }
+    }
+
+    fn log_tail(&self) -> String {
+        self.server_log
+            .lock()
+            .map(|log| log.iter().cloned().collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default()
+    }
+}
+
+pub struct EmbeddedHandle {
+    pub frame_rx: Receiver<EmbeddedFrame>,
+    pub event_rx: Receiver<EmbeddedEvent>,
+    control_tx: Sender<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+    worker: Option<JoinHandle<()>>,
+    stopped: bool,
+}
+
+impl EmbeddedHandle {
+    pub fn start(config: EmbeddedConfig) -> Self {
+        let (frame_tx, frame_rx) = mpsc::sync_channel(2);
+        let (event_tx, event_rx) = mpsc::channel();
+        let (control_tx, control_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Shared::default());
+        let worker_stop = Arc::clone(&stop);
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::spawn(move || {
+            let result = run_session(
+                config,
+                frame_tx,
+                event_tx.clone(),
+                control_rx,
+                worker_stop,
+                Arc::clone(&worker_shared),
+            );
+            match result {
+                Ok(()) => {
+                    let _ = event_tx.send(EmbeddedEvent::Ended(
+                        "Sesi embedded berakhir".to_owned(),
+                    ));
+                }
+                Err(error) => {
+                    let tail = worker_shared.log_tail();
+                    let message = if tail.trim().is_empty() {
+                        error
+                    } else {
+                        format!("{error}\nLog scrcpy-server:\n{tail}")
+                    };
+                    let _ = event_tx.send(EmbeddedEvent::Error(message));
+                }
+            }
+        });
+        Self {
+            frame_rx,
+            event_rx,
+            control_tx,
+            stop,
+            shared,
+            worker: Some(worker),
+            stopped: false,
+        }
+    }
+
+    pub fn send_control(&self, message: Vec<u8>) -> Result<(), String> {
+        self.control_tx
+            .send(message)
+            .map_err(|_| "Sesi embedded sudah berhenti".to_owned())
+    }
+
+    pub fn stop(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        self.stop.store(true, Ordering::SeqCst);
+        self.shared.shutdown_sockets();
+        self.shared.kill_children();
+        remove_reverse(&self.shared);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for EmbeddedHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn remove_reverse(shared: &Shared) {
+    let serial = shared.serial.lock().ok().and_then(|value| value.clone());
+    let scid = shared.scid.lock().ok().and_then(|value| *value);
+    if let (Some(serial), Some(scid)) = (serial, scid) {
+        let socket = format!("localabstract:scrcpy_{scid:08x}");
+        let _ = Command::new("adb")
+            .args(["-s", &serial, "reverse", "--remove", &socket])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketHeader {
+    Session {
+        width: u32,
+        height: u32,
+        client_resized: bool,
+    },
+    Media {
+        config: bool,
+        key_frame: bool,
+        pts: u64,
+        size: usize,
+    },
+}
+
+pub fn parse_packet_header(version_major: u32, header: &[u8; 12]) -> Result<PacketHeader, String> {
+    let first = u64::from_be_bytes(header[0..8].try_into().unwrap());
+    let second = u32::from_be_bytes(header[8..12].try_into().unwrap());
+    if version_major >= 4 && first >> 63 == 1 {
+        let flags = (first >> 32) as u32;
+        let width = (first & 0xffff_ffff) as u32;
+        let height = second;
+        if width == 0 || height == 0 || width > 8192 || height > 8192 {
+            return Err(format!("Ukuran sesi video tidak valid: {width}x{height}"));
+        }
+        return Ok(PacketHeader::Session {
+            width,
+            height,
+            client_resized: flags & 1 == 1,
+        });
+    }
+
+    let (config, key_frame, pts) = if version_major >= 4 {
+        (
+            first >> 62 & 1 == 1,
+            first >> 61 & 1 == 1,
+            first & ((1u64 << 61) - 1),
+        )
+    } else {
+        (
+            first >> 63 & 1 == 1,
+            first >> 62 & 1 == 1,
+            first & ((1u64 << 62) - 1),
+        )
+    };
+    let size = second as usize;
+    if size == 0 || size > MAX_PACKET_SIZE {
+        return Err(format!("Ukuran paket video tidak valid: {size}"));
+    }
+    Ok(PacketHeader::Media {
+        config,
+        key_frame,
+        pts,
+        size,
+    })
+}
+
+pub fn map_coordinate(
+    pointer: (f32, f32),
+    rect_min: (f32, f32),
+    rect_size: (f32, f32),
+    display_size: (u32, u32),
+) -> Option<(i32, i32)> {
+    if rect_size.0 <= 0.0 || rect_size.1 <= 0.0 || display_size.0 == 0 || display_size.1 == 0 {
+        return None;
+    }
+    let x = (pointer.0 - rect_min.0) / rect_size.0;
+    let y = (pointer.1 - rect_min.1) / rect_size.1;
+    if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+        return None;
+    }
+    Some((
+        (x * (display_size.0.saturating_sub(1)) as f32).round() as i32,
+        (y * (display_size.1.saturating_sub(1)) as f32).round() as i32,
+    ))
+}
+
+fn push_position(message: &mut Vec<u8>, x: i32, y: i32, width: u32, height: u32) {
+    message.extend_from_slice(&x.to_be_bytes());
+    message.extend_from_slice(&y.to_be_bytes());
+    message.extend_from_slice(&(width.min(u16::MAX as u32) as u16).to_be_bytes());
+    message.extend_from_slice(&(height.min(u16::MAX as u32) as u16).to_be_bytes());
+}
+
+pub fn touch_message(
+    action: u8,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    buttons: u32,
+) -> Vec<u8> {
+    let mut message = Vec::with_capacity(32);
+    message.push(2); // INJECT_TOUCH_EVENT
+    message.push(action);
+    message.extend_from_slice(&0u64.to_be_bytes()); // pointer id
+    push_position(&mut message, x, y, width, height);
+    let pressure: u16 = if action == 1 { 0 } else { u16::MAX };
+    message.extend_from_slice(&pressure.to_be_bytes());
+    message.extend_from_slice(&buttons.to_be_bytes()); // action button
+    message.extend_from_slice(&buttons.to_be_bytes()); // buttons state
+    message
+}
+
+fn encode_scroll(value: f32) -> i16 {
+    let clamped = value.clamp(-16.0, 16.0);
+    if clamped == 16.0 {
+        i16::MAX
+    } else if clamped == -16.0 {
+        i16::MIN
+    } else {
+        (clamped / 16.0 * i16::MAX as f32).round() as i16
+    }
+}
+
+pub fn scroll_message(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    hscroll: f32,
+    vscroll: f32,
+) -> Vec<u8> {
+    let mut message = Vec::with_capacity(21);
+    message.push(3); // INJECT_SCROLL_EVENT
+    push_position(&mut message, x, y, width, height);
+    message.extend_from_slice(&encode_scroll(hscroll).to_be_bytes());
+    message.extend_from_slice(&encode_scroll(vscroll).to_be_bytes());
+    message.extend_from_slice(&0u32.to_be_bytes());
+    message
+}
+
+pub fn keycode_message(action: u8, keycode: i32, meta_state: i32) -> Vec<u8> {
+    let mut message = Vec::with_capacity(14);
+    message.push(0); // INJECT_KEYCODE
+    message.push(action);
+    message.extend_from_slice(&keycode.to_be_bytes());
+    message.extend_from_slice(&0i32.to_be_bytes());
+    message.extend_from_slice(&meta_state.to_be_bytes());
+    message
+}
+
+pub fn text_message(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(300);
+    let mut message = Vec::with_capacity(5 + len);
+    message.push(1); // INJECT_TEXT
+    message.extend_from_slice(&(len as u32).to_be_bytes());
+    message.extend_from_slice(&bytes[..len]);
+    message
+}
+
+pub fn start_app_message(package: &str) -> Vec<u8> {
+    let bytes = package.as_bytes();
+    let len = bytes.len().min(u8::MAX as usize);
+    let mut message = Vec::with_capacity(2 + len);
+    message.push(16); // START_APP
+    message.push(len as u8);
+    message.extend_from_slice(&bytes[..len]);
+    message
+}
+
+pub fn back_message(action: u8) -> Vec<u8> {
+    vec![4, action] // BACK_OR_SCREEN_ON
+}
+
+fn parse_version(output: &str) -> Option<(String, u32)> {
+    for token in output.split(|c: char| !(c.is_ascii_digit() || c == '.')) {
+        let token = token.trim_matches('.');
+        let mut parts = token.split('.');
+        let Some(major) = parts.next().and_then(|v| v.parse::<u32>().ok()) else {
+            continue;
+        };
+        if parts.next().is_some() {
+            return Some((token.to_owned(), major));
+        }
+    }
+    None
+}
+
+fn find_executable(name: &str) -> Option<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    [
+        format!("/usr/local/bin/{name}"),
+        format!("/usr/bin/{name}"),
+        format!("/opt/homebrew/bin/{name}"),
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|path| path.is_file())
+}
+
+fn scrcpy_installation() -> Result<(PathBuf, String, u32, PathBuf), String> {
+    let executable = std::env::var_os("ORENDEX_SCRCPY")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| find_executable("scrcpy"))
+        .ok_or_else(|| "scrcpy tidak ditemukan di PATH".to_owned())?;
+    let output = Command::new(&executable)
+        .arg("--version")
+        .output()
+        .map_err(|error| format!("Gagal menjalankan scrcpy --version: {error}"))?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (version, major) = parse_version(&text)
+        .ok_or_else(|| format!("Versi scrcpy tidak terbaca: {}", text.trim()))?;
+    if major < 3 {
+        return Err(format!(
+            "scrcpy {version} terlalu lama untuk virtual display embedded; perlu scrcpy 3.x atau lebih baru"
+        ));
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(path) = std::env::var_os("SCRCPY_SERVER_PATH") {
+        candidates.push(PathBuf::from(path));
+    }
+    let canonical = executable.canonicalize().unwrap_or_else(|_| executable.clone());
+    for exe in [&executable, &canonical] {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("scrcpy-server"));
+            candidates.push(parent.join("../share/scrcpy/scrcpy-server"));
+            candidates.push(parent.join("../share/scrcpy/scrcpy-server.jar"));
+        }
+    }
+    for path in [
+        "/usr/local/share/scrcpy/scrcpy-server",
+        "/usr/share/scrcpy/scrcpy-server",
+        "/opt/homebrew/share/scrcpy/scrcpy-server",
+        "/usr/local/share/scrcpy/scrcpy-server.jar",
+        "/usr/share/scrcpy/scrcpy-server.jar",
+    ] {
+        candidates.push(PathBuf::from(path));
+    }
+    let server = candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            "File scrcpy-server tidak ditemukan. Set SCRCPY_SERVER_PATH ke file server dari instalasi scrcpy yang sama".to_owned()
+        })?;
+    Ok((executable, version, major, server))
+}
+
+fn command_checked(program: &str, args: &[String], what: &str) -> Result<String, String> {
+    let output = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|error| format!("{what} gagal dijalankan: {error}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Err(format!(
+            "{what} gagal: {} {}",
+            stdout.trim(),
+            stderr.trim()
+        )
+        .trim()
+        .to_owned())
+    }
+}
+
+fn random_scid() -> u32 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0x1234_5678);
+    let mixed = nanos ^ ((std::process::id() as u64) << 17) ^ (nanos >> 23);
+    let scid = (mixed as u32) & 0x7fff_ffff;
+    if scid == 0 { 1 } else { scid }
+}
+
+fn accept_socket(
+    listener: &TcpListener,
+    stop: &AtomicBool,
+    deadline: Instant,
+    name: &str,
+) -> Result<TcpStream, String> {
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err("Sesi embedded dibatalkan".to_owned());
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(format!("Timeout menunggu socket {name} scrcpy-server"));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => return Err(format!("Gagal menerima socket {name}: {error}")),
+        }
+    }
+}
+
+struct Decoder {
+    stdin: std::process::ChildStdin,
+    width: u32,
+    height: u32,
+}
+
+fn spawn_decoder(
+    width: u32,
+    height: u32,
+    frame_tx: SyncSender<EmbeddedFrame>,
+    event_tx: Sender<EmbeddedEvent>,
+    shared: Arc<Shared>,
+) -> Result<Decoder, String> {
+    let ffmpeg = find_executable("ffmpeg")
+        .ok_or_else(|| "ffmpeg tidak ditemukan untuk decode H.264 embedded".to_owned())?;
+    let mut child = Command::new(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-fflags",
+            "nobuffer",
+            "-flags",
+            "low_delay",
+            "-f",
+            "h264",
+            "-i",
+            "pipe:0",
+            "-an",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "pipe:1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Gagal menjalankan ffmpeg: {error}"))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "stdin ffmpeg tidak tersedia".to_owned())?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "stdout ffmpeg tidak tersedia".to_owned())?;
+    if let Some(stderr) = child.stderr.take() {
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = event_tx.send(EmbeddedEvent::Status(format!("ffmpeg: {line}")));
+            }
+        });
+    }
+    shared.add_child(child);
+    thread::spawn(move || {
+        let frame_size = width as usize * height as usize * 4;
+        loop {
+            let mut rgba = vec![0u8; frame_size];
+            if stdout.read_exact(&mut rgba).is_err() {
+                break;
+            }
+            let frame = EmbeddedFrame {
+                width,
+                height,
+                rgba,
+            };
+            match frame_tx.try_send(frame) {
+                Ok(()) | Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Disconnected(_)) => break,
+            }
+        }
+    });
+    Ok(Decoder {
+        stdin,
+        width,
+        height,
+    })
+}
+
+fn read_exact_vec(stream: &mut TcpStream, size: usize) -> Result<Vec<u8>, String> {
+    let mut buffer = vec![0u8; size];
+    stream
+        .read_exact(&mut buffer)
+        .map_err(|error| format!("Socket video terputus: {error}"))?;
+    Ok(buffer)
+}
+
+fn run_video(
+    mut stream: TcpStream,
+    version_major: u32,
+    initial_size: Option<(u32, u32)>,
+    frame_tx: SyncSender<EmbeddedFrame>,
+    event_tx: Sender<EmbeddedEvent>,
+    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+) -> Result<(), String> {
+    let mut current_size = initial_size;
+    if let Some((width, height)) = current_size {
+        let _ = event_tx.send(EmbeddedEvent::Size(width, height));
+    }
+    let mut decoder: Option<Decoder> = None;
+    let mut config_packet: Option<Vec<u8>> = None;
+
+    while !stop.load(Ordering::SeqCst) {
+        let header_vec = match read_exact_vec(&mut stream, 12) {
+            Ok(header) => header,
+            Err(error) => {
+                if stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        let header: [u8; 12] = header_vec.try_into().unwrap();
+        match parse_packet_header(version_major, &header)? {
+            PacketHeader::Session { width, height, .. } => {
+                if current_size != Some((width, height)) {
+                    current_size = Some((width, height));
+                    decoder = None;
+                    let _ = event_tx.send(EmbeddedEvent::Size(width, height));
+                }
+            }
+            PacketHeader::Media { config, size, .. } => {
+                let payload = read_exact_vec(&mut stream, size)?;
+                if config {
+                    config_packet = Some(payload.clone());
+                }
+                let Some((width, height)) = current_size else {
+                    continue;
+                };
+                if decoder
+                    .as_ref()
+                    .is_none_or(|decoder| decoder.width != width || decoder.height != height)
+                {
+                    decoder = Some(spawn_decoder(
+                        width,
+                        height,
+                        frame_tx.clone(),
+                        event_tx.clone(),
+                        Arc::clone(&shared),
+                    )?);
+                    if !config {
+                        if let Some(config) = &config_packet {
+                            let decoder = decoder.as_mut().unwrap();
+                            decoder
+                                .stdin
+                                .write_all(config)
+                                .map_err(|error| format!("Decoder menolak config H.264: {error}"))?;
+                        }
+                    }
+                }
+                let decoder = decoder.as_mut().unwrap();
+                decoder
+                    .stdin
+                    .write_all(&payload)
+                    .map_err(|error| format!("Decoder H.264 berhenti: {error}"))?;
+                let _ = decoder.stdin.flush();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn drain_device_messages(mut stream: TcpStream, stop: Arc<AtomicBool>) {
+    let mut one = [0u8; 1];
+    while !stop.load(Ordering::SeqCst) {
+        if stream.read_exact(&mut one).is_err() {
+            break;
+        }
+        let result = match one[0] {
+            0 => {
+                // CLIPBOARD: u32 length + bytes
+                let mut len = [0u8; 4];
+                stream.read_exact(&mut len).and_then(|_| {
+                    let size = u32::from_be_bytes(len) as usize;
+                    if size > 1024 * 1024 {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "clipboard too large"));
+                    }
+                    let mut data = vec![0u8; size];
+                    stream.read_exact(&mut data)
+                })
+            }
+            1 => {
+                // ACK_CLIPBOARD: u64 sequence
+                let mut data = [0u8; 8];
+                stream.read_exact(&mut data)
+            }
+            2 => {
+                // UHID_OUTPUT: u16 id + u16 size + bytes
+                let mut header = [0u8; 4];
+                stream.read_exact(&mut header).and_then(|_| {
+                    let size = u16::from_be_bytes([header[2], header[3]]) as usize;
+                    let mut data = vec![0u8; size];
+                    stream.read_exact(&mut data)
+                })
+            }
+            _ => break,
+        };
+        if result.is_err() {
+            break;
+        }
+    }
+}
+
+fn run_session(
+    config: EmbeddedConfig,
+    frame_tx: SyncSender<EmbeddedFrame>,
+    event_tx: Sender<EmbeddedEvent>,
+    control_rx: Receiver<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+) -> Result<(), String> {
+    let (_scrcpy_exe, version, version_major, server_path) = scrcpy_installation()?;
+    let scid = random_scid();
+    if let Ok(mut serial) = shared.serial.lock() {
+        *serial = Some(config.serial.clone());
+    }
+    if let Ok(mut value) = shared.scid.lock() {
+        *value = Some(scid);
+    }
+
+    let _ = event_tx.send(EmbeddedEvent::Status(format!(
+        "Menyiapkan embedded scrcpy {version}..."
+    )));
+    let remote_server = format!("/data/local/tmp/orendex-scrcpy-server-{scid:08x}.jar");
+    command_checked(
+        "adb",
+        &[
+            "-s".to_owned(),
+            config.serial.clone(),
+            "push".to_owned(),
+            server_path.to_string_lossy().into_owned(),
+            remote_server.clone(),
+        ],
+        "adb push scrcpy-server",
+    )?;
+
+    // Port 0 gives every embedded session a unique local forward port. Avoid
+    // 28741 explicitly because that port belongs to the OrenDex companion.
+    let listener = loop {
+        let candidate = TcpListener::bind(("127.0.0.1", 0))
+            .map_err(|error| format!("Gagal membuka port lokal embedded: {error}"))?;
+        if candidate
+            .local_addr()
+            .map(|addr| addr.port() != 28741)
+            .unwrap_or(false)
+        {
+            break candidate;
+        }
+    };
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| format!("Gagal mengatur listener embedded: {error}"))?;
+    let local_port = listener
+        .local_addr()
+        .map_err(|error| format!("Port lokal embedded tidak terbaca: {error}"))?
+        .port();
+    let socket_name = format!("localabstract:scrcpy_{scid:08x}");
+    let reverse_result = command_checked(
+        "adb",
+        &[
+            "-s".to_owned(),
+            config.serial.clone(),
+            "reverse".to_owned(),
+            socket_name.clone(),
+            format!("tcp:{local_port}"),
+        ],
+        "adb reverse scrcpy",
+    );
+    if let Err(error) = reverse_result {
+        return Err(error);
+    }
+
+    let cleanup_reverse = |shared: &Shared| remove_reverse(shared);
+    let mut server_args = vec![
+        "-s".to_owned(),
+        config.serial.clone(),
+        "shell".to_owned(),
+        format!("CLASSPATH={remote_server}"),
+        "app_process".to_owned(),
+        "/".to_owned(),
+        "com.genymobile.scrcpy.Server".to_owned(),
+        version.clone(),
+        format!("scid={scid:08x}"),
+        "log_level=info".to_owned(),
+        "tunnel_forward=false".to_owned(),
+        "video=true".to_owned(),
+        "audio=false".to_owned(),
+        format!("control={}", config.control_enabled),
+        "video_codec=h264".to_owned(),
+        "stay_awake=true".to_owned(),
+        "cleanup=true".to_owned(),
+        "clipboard_autosync=false".to_owned(),
+    ];
+    if config.virtual_display {
+        server_args.push(format!(
+            "new_display={}x{}/{}",
+            config.width, config.height, config.dpi
+        ));
+        server_args.push("vd_destroy_content=true".to_owned());
+        server_args.push("vd_system_decorations=false".to_owned());
+    }
+
+    let mut server_child = match Command::new("adb")
+        .args(&server_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            cleanup_reverse(&shared);
+            return Err(format!("Gagal menjalankan scrcpy-server: {error}"));
+        }
+    };
+    if let Some(stdout) = server_child.stdout.take() {
+        let shared_log = Arc::clone(&shared);
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                shared_log.push_log(line);
+            }
+        });
+    }
+    if let Some(stderr) = server_child.stderr.take() {
+        let shared_log = Arc::clone(&shared);
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                shared_log.push_log(line);
+            }
+        });
+    }
+    shared.add_child(server_child);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut video = match accept_socket(&listener, &stop, deadline, "video") {
+        Ok(stream) => stream,
+        Err(error) => {
+            cleanup_reverse(&shared);
+            shared.kill_children();
+            return Err(error);
+        }
+    };
+    shared.add_socket(&video);
+
+    let control = if config.control_enabled {
+        match accept_socket(&listener, &stop, deadline, "control") {
+            Ok(stream) => {
+                shared.add_socket(&stream);
+                Some(stream)
+            }
+            Err(error) => {
+                cleanup_reverse(&shared);
+                shared.kill_children();
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+    drop(listener);
+
+    let device_meta = read_exact_vec(&mut video, DEVICE_META_SIZE)?;
+    let device_name = String::from_utf8_lossy(&device_meta)
+        .trim_end_matches('\0')
+        .trim()
+        .to_owned();
+    if !device_name.is_empty() {
+        let _ = event_tx.send(EmbeddedEvent::Status(format!(
+            "Embedded tersambung ke {device_name}"
+        )));
+    }
+
+    let codec_header = if version_major >= 4 {
+        read_exact_vec(&mut video, 4)?
+    } else {
+        read_exact_vec(&mut video, 12)?
+    };
+    let codec_id = u32::from_be_bytes(codec_header[0..4].try_into().unwrap());
+    if codec_id == 0 {
+        cleanup_reverse(&shared);
+        shared.kill_children();
+        return Err("scrcpy-server menonaktifkan stream video".to_owned());
+    }
+    if codec_id == 1 {
+        cleanup_reverse(&shared);
+        shared.kill_children();
+        return Err("scrcpy-server melaporkan error konfigurasi video".to_owned());
+    }
+    if codec_id != 0x6832_3634 {
+        cleanup_reverse(&shared);
+        shared.kill_children();
+        return Err(format!("Codec video bukan H.264: 0x{codec_id:08x}"));
+    }
+    let initial_size = if version_major >= 4 {
+        None
+    } else {
+        let width = u32::from_be_bytes(codec_header[4..8].try_into().unwrap());
+        let height = u32::from_be_bytes(codec_header[8..12].try_into().unwrap());
+        if width == 0 || height == 0 {
+            cleanup_reverse(&shared);
+            shared.kill_children();
+            return Err(format!("Ukuran video awal tidak valid: {width}x{height}"));
+        }
+        Some((width, height))
+    };
+
+    if let Some(control_stream) = control {
+        let reader_stream = control_stream
+            .try_clone()
+            .map_err(|error| format!("Gagal clone socket control: {error}"))?;
+        let reader_stop = Arc::clone(&stop);
+        thread::spawn(move || drain_device_messages(reader_stream, reader_stop));
+
+        let mut writer = control_stream;
+        if let Some(package) = &config.package {
+            writer
+                .write_all(&start_app_message(package))
+                .map_err(|error| format!("Gagal mengirim START_APP {package}: {error}"))?;
+            let _ = writer.flush();
+        }
+        thread::spawn(move || {
+            while let Ok(message) = control_rx.recv() {
+                if writer.write_all(&message).is_err() {
+                    break;
+                }
+                let _ = writer.flush();
+            }
+            let _ = writer.shutdown(Shutdown::Both);
+        });
+    } else {
+        // Drain queued control messages so senders do not accumulate forever.
+        thread::spawn(move || while control_rx.recv().is_ok() {});
+    }
+
+    let video_stop = Arc::clone(&stop);
+    let video_shared = Arc::clone(&shared);
+    let video_event_tx = event_tx.clone();
+    let video_thread = thread::spawn(move || {
+        run_video(
+            video,
+            version_major,
+            initial_size,
+            frame_tx,
+            video_event_tx,
+            video_stop,
+            video_shared,
+        )
+    });
+
+    let result = match video_thread.join() {
+        Ok(result) => result,
+        Err(_) => Err("Thread video embedded panic".to_owned()),
+    };
+    stop.store(true, Ordering::SeqCst);
+    shared.shutdown_sockets();
+    shared.kill_children();
+    cleanup_reverse(&shared);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_v3_media_packet() {
+        let mut header = [0u8; 12];
+        header[0..8].copy_from_slice(&((1u64 << 62) | 12345).to_be_bytes());
+        header[8..12].copy_from_slice(&999u32.to_be_bytes());
+        assert_eq!(
+            parse_packet_header(3, &header).unwrap(),
+            PacketHeader::Media {
+                config: false,
+                key_frame: true,
+                pts: 12345,
+                size: 999,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_v4_session_and_config_packets() {
+        let mut session = [0u8; 12];
+        session[0..4].copy_from_slice(&0x8000_0001u32.to_be_bytes());
+        session[4..8].copy_from_slice(&1280u32.to_be_bytes());
+        session[8..12].copy_from_slice(&800u32.to_be_bytes());
+        assert_eq!(
+            parse_packet_header(4, &session).unwrap(),
+            PacketHeader::Session {
+                width: 1280,
+                height: 800,
+                client_resized: true,
+            }
+        );
+
+        let mut config = [0u8; 12];
+        config[0..8].copy_from_slice(&(1u64 << 62).to_be_bytes());
+        config[8..12].copy_from_slice(&42u32.to_be_bytes());
+        assert_eq!(
+            parse_packet_header(5, &config).unwrap(),
+            PacketHeader::Media {
+                config: true,
+                key_frame: false,
+                pts: 0,
+                size: 42,
+            }
+        );
+    }
+
+    #[test]
+    fn serializes_control_messages() {
+        let touch = touch_message(0, 100, 200, 1280, 800, 1);
+        assert_eq!(touch.len(), 32);
+        assert_eq!(touch[0], 2);
+        assert_eq!(&touch[10..14], &100i32.to_be_bytes());
+        assert_eq!(&touch[18..20], &1280u16.to_be_bytes());
+
+        let scroll = scroll_message(10, 20, 1280, 800, 16.0, -16.0);
+        assert_eq!(scroll.len(), 21);
+        assert_eq!(&scroll[13..15], &i16::MAX.to_be_bytes());
+        assert_eq!(&scroll[15..17], &i16::MIN.to_be_bytes());
+
+        assert_eq!(start_app_message("com.sec.android.gallery3d")[0], 16);
+        assert_eq!(text_message("halo")[0], 1);
+        assert_eq!(keycode_message(0, 66, 0).len(), 14);
+    }
+
+    #[test]
+    fn maps_coordinates() {
+        assert_eq!(
+            map_coordinate((150.0, 100.0), (50.0, 50.0), (200.0, 100.0), (1280, 800)),
+            Some((640, 400))
+        );
+        assert_eq!(
+            map_coordinate((10.0, 100.0), (50.0, 50.0), (200.0, 100.0), (1280, 800)),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_scrcpy_version() {
+        assert_eq!(
+            parse_version("scrcpy 3.3.4 <https://github.com/Genymobile/scrcpy>"),
+            Some(("3.3.4".to_owned(), 3))
+        );
+    }
+}
+
+
+pub fn prerequisite_status() -> Result<String, String> {
+    let (_exe, version, _major, server) = scrcpy_installation()?;
+    if find_executable("ffmpeg").is_none() {
+        return Err("ffmpeg tidak ditemukan untuk decode embedded".to_owned());
+    }
+    Ok(format!(
+        "scrcpy-server {version} siap ({})",
+        server.display()
+    ))
+}

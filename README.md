@@ -18,9 +18,21 @@ pengaturan jendela.
 - App drawer besar dengan pencarian dan grid ikon + label.
 - Label dan ikon asli dari companion; fallback daftar aplikasi lewat ADB dan
   ikon inisial bila companion belum aktif.
-- Setiap aplikasi dibuka sebagai jendela scrcpy display virtual sendiri.
-- Mirror layar HP dan desktop virtual.
-- Pilihan resolusi, DPI, fullscreen, audio, mode keyboard, dan mode mouse.
+- Boot/connection screen otomatis memeriksa ADB/device, memulai companion
+  bila terpasang, forward port companion `28741`, dan memeriksa embedded
+  display sebelum masuk desktop. Error ditampilkan dengan tombol coba lagi.
+- Setiap aplikasi dibuka sebagai jendela embedded di dalam OrenDex, bukan
+  jendela scrcpy eksternal. Jendela dapat digeser, diubah ukurannya,
+  diminimalkan, difokuskan dari taskbar, dan ditutup.
+- Mirror layar HP dan desktop virtual juga tampil embedded.
+- Input klik/drag/swipe, scroll, Back/Home/Recents, keyboard dasar, dan teks
+  diteruskan melalui control socket scrcpy.
+- Panel pengelola sambungan menampilkan status companion HTTP/ADB forward
+  `28741`, status embedded display/scrcpy-server, model device, tombol
+  Putuskan/Lupakan Device, dan Sambung Ulang Penuh.
+- Pilihan resolusi, DPI, ukuran jendela embedded, mode keyboard, dan mode
+  mouse. Audio embedded belum diteruskan; audio hanya tersedia pada fallback
+  eksternal eksplisit.
 - Panel notifikasi dari companion.
 - Quick settings Wi-Fi, Bluetooth, mode pesawat, kecerahan, dan volume media.
 - Kontrol media previous/play-pause/next dan volume.
@@ -33,7 +45,9 @@ hanya mengirim urutan input ADB ke HP.
 
 - Linux
 - `adb`
-- `scrcpy`
+- `scrcpy` 3.x atau lebih baru beserta file `scrcpy-server` dari instalasi
+  yang sama
+- `ffmpeg` untuk decode H.264 embedded
 - HP Android dengan USB debugging atau Wireless debugging aktif
 
 ## Build desktop
@@ -62,10 +76,10 @@ ORENDEX_SERIAL=<serial-adb> ./target/release/orendex-rust
 
 Companion berada di folder `companion/` dengan package
 `com.qiiin.orendex`. Companion menjalankan server hanya pada
-`127.0.0.1:27183` di HP. Desktop mengaksesnya lewat:
+`127.0.0.1:28741` di HP. Desktop mengaksesnya lewat:
 
 ```bash
-adb forward tcp:27183 tcp:27183
+adb forward tcp:28741 tcp:28741
 ```
 
 Endpoint lokal:
@@ -108,8 +122,15 @@ aplikasi dari ADB dan ikon inisial.
 
 - OrenDex tidak mengganti SystemUI, launcher, framework, atau window manager
   Samsung. Karena itu perilakunya tidak 100% sama dengan Samsung DeX asli.
-- Jendela aplikasi adalah jendela scrcpy dengan display virtual; pengelolaan
-  jendela mengikuti desktop Linux dan scrcpy.
+- Jendela aplikasi adalah display virtual scrcpy-server yang dirender sebagai
+  texture egui di dalam OrenDex. OrenDex menjalankan server yang cocok dengan
+  versi `scrcpy` lokal, memakai ADB reverse dengan port lokal unik per sesi,
+  membaca stream H.264, mendecode lewat ffmpeg, dan mengirim input melalui
+  control socket. Port lokal embedded tidak memakai port companion `28741`.
+- Fallback scrcpy eksternal hanya dibuka bila pengguna menekan tombolnya atau
+  mengaktifkan fallback otomatis di pengaturan.
+- Input embedded memakai protokol SDK scrcpy, bukan UHID. UHID hanya berlaku
+  pada fallback eksternal.
 - Beberapa perintah quick settings dapat ditolak ROM Android tertentu.
 - Companion tidak dipasang otomatis oleh aplikasi desktop.
 - Data companion hanya melewati localhost HP dan ADB forward lokal.
