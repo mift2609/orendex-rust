@@ -1,6 +1,6 @@
 [package]
 name = "orendex-rust"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2021"
 description = "OrenDex: desktop ala Samsung DeX full Rust untuk Android lewat ADB dan scrcpy"
 license = "MIT"

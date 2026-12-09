@@ -17,8 +17,11 @@ settings, media, dan pengaturan jendela.
 
 - Daftar dan pilihan device ADB.
 - Koneksi Wi-Fi ADB dengan `adb connect` dan pairing.
-- Membuka fullscreen sendiri di Wayland/niri (bukan hanya maximized);
-  F11/Esc untuk keluar fullscreen, `--windowed` bila ingin jendela biasa.
+- Membuka jendela maximized (`app_id` Wayland `orendex`, judul `OrenDex`),
+  lalu meminta fullscreen setelah frame pertama supaya jendela tidak hilang
+  di niri/Wayland. Bila fullscreen gagal, OrenDex tetap maximized dan
+  statusnya tampil. F11/Esc untuk toggle/keluar fullscreen, `--windowed`
+  bila ingin tetap maximized.
 - Desktop wallpaper gradient mesh halus tanpa lingkaran besar, ikon pin
   dengan hover, taskbar translucent,
   Back/Home/Recents.

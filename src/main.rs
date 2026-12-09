@@ -125,6 +125,10 @@ struct DexApp {
     dpi: u32,
     fullscreen: bool,
     desktop_fullscreen: bool,
+    fullscreen_pending: bool,
+    fullscreen_requested_at: Option<Instant>,
+    window_frame_count: u64,
+    window_status: String,
     pending_open_app: Option<String>,
     suppress_escape: bool,
     drawer_focus_pending: bool,
@@ -158,7 +162,7 @@ struct DexApp {
 }
 
 impl DexApp {
-    fn new(pending_open_app: Option<String>, desktop_fullscreen: bool) -> Self {
+    fn new(pending_open_app: Option<String>, want_fullscreen: bool) -> Self {
         let (bg_status_tx, bg_status_rx) = std::sync::mpsc::channel();
         let app = Self {
             devices: Vec::new(),
@@ -192,7 +196,15 @@ impl DexApp {
             resolution_index: 1,
             dpi: 200,
             fullscreen: false,
-            desktop_fullscreen,
+            desktop_fullscreen: false,
+            fullscreen_pending: want_fullscreen,
+            fullscreen_requested_at: None,
+            window_frame_count: 0,
+            window_status: if want_fullscreen {
+                "Jendela maximized; fullscreen diminta setelah frame pertama".to_owned()
+            } else {
+                "Jendela maximized (--windowed)".to_owned()
+            },
             pending_open_app,
             suppress_escape: false,
             drawer_focus_pending: false,
@@ -227,6 +239,89 @@ impl DexApp {
         app
     }
 
+
+    fn request_desktop_fullscreen(&mut self, ctx: &egui::Context) {
+        self.fullscreen_pending = false;
+        self.fullscreen_requested_at = Some(Instant::now());
+        self.window_status = "Meminta fullscreen ke compositor...".to_owned();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
+    fn exit_desktop_fullscreen(&mut self, ctx: &egui::Context) {
+        self.desktop_fullscreen = false;
+        self.fullscreen_pending = false;
+        self.fullscreen_requested_at = None;
+        self.window_status = "Jendela maximized".to_owned();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+    }
+
+    fn update_desktop_window(&mut self, ctx: &egui::Context) {
+        let (reported_fullscreen, covers_monitor) = ctx.input(|input| {
+            let viewport = input.viewport();
+            let covers_monitor = match (viewport.inner_rect, viewport.monitor_size) {
+                (Some(inner), Some(monitor)) => {
+                    inner.width() >= monitor.x - 2.0 && inner.height() >= monitor.y - 2.0
+                }
+                _ => false,
+            };
+            (viewport.fullscreen, covers_monitor)
+        });
+        if let Some(fullscreen) = reported_fullscreen {
+            self.desktop_fullscreen = fullscreen;
+        }
+        // Sawetara compositor ora nglaporake flag fullscreen; ukuran
+        // jendela sing nutupi monitor dianggep bukti fullscreen kasil,
+        // supaya timeout ora mbatalake fullscreen sing wis mlaku.
+        if covers_monitor && self.fullscreen_requested_at.is_some() {
+            self.desktop_fullscreen = true;
+        }
+        if self.desktop_fullscreen {
+            self.fullscreen_pending = false;
+            self.fullscreen_requested_at = None;
+            self.window_status = "Jendela fullscreen".to_owned();
+        }
+
+        self.window_frame_count = self.window_frame_count.saturating_add(1);
+
+        // Frame pisanan kudu kebentuk dhisik. Ing niri/Wayland, njaluk
+        // fullscreen langsung ing ViewportBuilder nggawe proses mlaku
+        // tanpa jendela sing katon ing `niri msg windows`.
+        if self.fullscreen_pending && self.window_frame_count >= 2 {
+            self.request_desktop_fullscreen(ctx);
+        }
+
+        if let Some(requested_at) = self.fullscreen_requested_at {
+            if !self.desktop_fullscreen && requested_at.elapsed() >= Duration::from_secs(3) {
+                self.fullscreen_requested_at = None;
+                self.window_status =
+                    "Fullscreen gagal; OrenDex tetap maximized. Tekan F11 untuk coba lagi."
+                        .to_owned();
+                self.status = self.window_status.clone();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
+
+        let fullscreen_active = self.desktop_fullscreen
+            || self.fullscreen_pending
+            || self.fullscreen_requested_at.is_some();
+        if ctx.input(|input| input.key_pressed(egui::Key::F11)) {
+            if fullscreen_active {
+                self.exit_desktop_fullscreen(ctx);
+            } else {
+                self.request_desktop_fullscreen(ctx);
+            }
+        } else if fullscreen_active
+            && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+        {
+            self.suppress_escape = true;
+            self.exit_desktop_fullscreen(ctx);
+        }
+    }
 
     fn start_companion(&mut self, serial: &str) -> bool {
         let installed = adb_shell(serial, &["pm", "path", "com.qiiin.orendex"])
@@ -1089,21 +1184,7 @@ enum Action {
 
 impl eframe::App for DexApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if let Some(fullscreen) = ctx.input(|input| input.viewport().fullscreen) {
-            self.desktop_fullscreen = fullscreen;
-        }
-        if ctx.input(|input| input.key_pressed(egui::Key::F11)) {
-            self.desktop_fullscreen = !self.desktop_fullscreen;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
-                self.desktop_fullscreen,
-            ));
-        } else if self.desktop_fullscreen
-            && ctx.input(|input| input.key_pressed(egui::Key::Escape))
-        {
-            self.desktop_fullscreen = false;
-            self.suppress_escape = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-        }
+        self.update_desktop_window(ctx);
         if !self.boot_ready {
             let mut actions = Vec::new();
             self.show_boot_screen(ctx, &mut actions);
@@ -1671,6 +1752,7 @@ impl DexApp {
                         .show(ui, |ui| {
                             ui.set_width(620.0);
                             for (label, status) in [
+                                ("Jendela", &self.window_status),
                                 ("ADB / Device", &self.adb_status),
                                 ("Companion Service", &self.companion_status),
                                 ("Embedded Display", &self.embedded_status),
@@ -1741,6 +1823,7 @@ impl DexApp {
                     "Performa OrenDex: RAM {} MB • {:.0} fps embedded",
                     self.rss_mb, self.fps
                 ));
+                ui.label(format!("Jendela: {}", self.window_status));
                 ui.separator();
                 if ui.button("Sambung Ulang Penuh").clicked() {
                     actions.push(Action::FullReconnect);
@@ -3057,17 +3140,17 @@ fn main() -> eframe::Result {
         }
     };
     let windowed = args.iter().any(|arg| arg == "--windowed");
-    let mut viewport = egui::ViewportBuilder::default()
+    // Jendela kudu kebentuk maximized dhisik. Fullscreen dikirim nganggo
+    // ViewportCommand sakwise frame pisanan; njaluk fullscreen langsung
+    // ing builder nggawe jendela ilang ing niri/Wayland (bug 0.5.1).
+    let viewport = egui::ViewportBuilder::default()
+        .with_app_id("orendex")
         .with_title("OrenDex")
         .with_inner_size([1600.0, 960.0])
-        .with_min_inner_size([900.0, 560.0]);
-    viewport = if windowed {
-        viewport.with_maximized(true)
-    } else {
-        // Njaluk fullscreen dhewe wiwit mbukak, dudu mung maximized sing
-        // isih ninggalake panel niri (1366x716 ing tes nyata).
-        viewport.with_fullscreen(true)
-    };
+        .with_min_inner_size([900.0, 560.0])
+        .with_visible(true)
+        .with_fullscreen(false)
+        .with_maximized(true);
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
