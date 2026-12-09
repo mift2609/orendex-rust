@@ -527,13 +527,58 @@ struct Decoder {
     child: Child,
     width: u32,
     height: u32,
+    alive: Arc<AtomicBool>,
 }
 
 impl Drop for Decoder {
     fn drop(&mut self) {
+        // Tandhani dhisik supaya thread stdout ora nglaporake EOF iki
+        // minangka error nalika decoder pancen sengaja diganti/ditutup.
+        self.alive.store(false, Ordering::SeqCst);
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Argumen ffmpeg kanggo decode H.264 Annex B saka pipe kanthi latensi
+/// endhek.
+///
+/// Sing paling penting: `-probesize 32 -analyzeduration 0`. Tanpa kuwi
+/// ffmpeg ngenteni nganti megabytes data kanggo probing stream mentah,
+/// dadi layar statis (Galeri) ora ngetokake frame pertama nganti suwe.
+/// `-fflags nobuffer` sengaja ORA dienggo: ing tes pipe nyata kuwi malah
+/// nahan frame. Filter `fps=` uga dicopot (raw H.264 tanpa timestamp);
+/// wates 30 fps wis ditindakake server liwat `max_fps=30` lan frame
+/// keluwihan dibuwang ing channel texture. `scale` njamin ukuran RGBA
+/// persis kaya sing diwaca thread stdout sanajan ukuran encode beda.
+fn decoder_args(width: u32, height: u32) -> Vec<String> {
+    vec![
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+        "-flags".to_owned(),
+        "low_delay".to_owned(),
+        "-probesize".to_owned(),
+        "32".to_owned(),
+        "-analyzeduration".to_owned(),
+        "0".to_owned(),
+        "-f".to_owned(),
+        "h264".to_owned(),
+        "-i".to_owned(),
+        "pipe:0".to_owned(),
+        "-an".to_owned(),
+        "-vf".to_owned(),
+        format!("scale={width}:{height}:flags=fast_bilinear"),
+        "-fps_mode".to_owned(),
+        "passthrough".to_owned(),
+        "-flush_packets".to_owned(),
+        "1".to_owned(),
+        "-f".to_owned(),
+        "rawvideo".to_owned(),
+        "-pix_fmt".to_owned(),
+        "rgba".to_owned(),
+        "pipe:1".to_owned(),
+    ]
 }
 
 fn spawn_decoder(
@@ -546,29 +591,7 @@ fn spawn_decoder(
     let ffmpeg = find_executable("ffmpeg")
         .ok_or_else(|| "ffmpeg tidak ditemukan untuk decode H.264 embedded".to_owned())?;
     let mut child = Command::new(ffmpeg)
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-fflags",
-            "nobuffer",
-            "-flags",
-            "low_delay",
-            "-f",
-            "h264",
-            "-i",
-            "pipe:0",
-            "-an",
-            // Layar laptop lawas: 30 fps cukup alus lan ngirit CPU decode
-            // + upload texture RGBA saben frame.
-            "-vf",
-            "fps=30",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "pipe:1",
-        ])
+        .args(decoder_args(width, height))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -583,20 +606,48 @@ fn spawn_decoder(
         .take()
         .ok_or_else(|| "stdout ffmpeg tidak tersedia".to_owned())?;
     let frame_event_tx = event_tx.clone();
+    let alive = Arc::new(AtomicBool::new(true));
+    let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     if let Some(stderr) = child.stderr.take() {
+        let tail = Arc::clone(&stderr_tail);
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Ok(mut tail) = tail.lock() {
+                    if tail.len() >= 8 {
+                        tail.pop_front();
+                    }
+                    tail.push_back(line.clone());
+                }
                 let _ = event_tx.send(EmbeddedEvent::Status(format!("ffmpeg: {line}")));
             }
         });
     }
     let _ = shared;
+    let stdout_alive = Arc::clone(&alive);
     thread::spawn(move || {
         let frame_size = width as usize * height as usize * 4;
         let mut first_frame = true;
         loop {
             let mut rgba = vec![0u8; frame_size];
             if stdout.read_exact(&mut rgba).is_err() {
+                // ffmpeg mati dhewe (dudu diganti/ditutup) sadurunge frame
+                // pertama: laporke minangka error karo stderr pungkasan,
+                // aja mung loading nganti timeout.
+                if first_frame && stdout_alive.load(Ordering::SeqCst) {
+                    // Wenehi wektu sedhela thread stderr ngrampungke baris
+                    // pungkasan sadurunge tail diwaca.
+                    thread::sleep(Duration::from_millis(150));
+                    let tail = stderr_tail
+                        .lock()
+                        .map(|tail| tail.iter().cloned().collect::<Vec<_>>().join("\n"))
+                        .unwrap_or_default();
+                    let message = if tail.trim().is_empty() {
+                        "Decoder ffmpeg berhenti sebelum frame pertama".to_owned()
+                    } else {
+                        format!("Decoder ffmpeg berhenti sebelum frame pertama:\n{tail}")
+                    };
+                    let _ = frame_event_tx.send(EmbeddedEvent::Error(message));
+                }
                 break;
             }
             if first_frame {
@@ -619,6 +670,7 @@ fn spawn_decoder(
         child,
         width,
         height,
+        alive,
     })
 }
 
@@ -650,6 +702,10 @@ fn run_video(
     let mut decoder: Option<Decoder> = None;
     let mut config_packet: Option<Vec<u8>> = None;
     let mut announced_first_media = false;
+    // Decoder mung diwenehi panganan wiwit keyframe: packet non-keyframe
+    // sadurunge IDR (utawa sakwise config/ukuran anyar) ora isa didecode
+    // lan mung nggawe ffmpeg error/buffering.
+    let mut waiting_keyframe = true;
 
     while !stop.load(Ordering::SeqCst) {
         let header_vec = match read_exact_vec(&mut stream, 12) {
@@ -669,20 +725,34 @@ fn run_video(
                 if current_size != Some((width, height)) {
                     current_size = Some((width, height));
                     decoder = None;
+                    waiting_keyframe = true;
                     let _ = event_tx.send(EmbeddedEvent::Size(width, height));
                     let _ = event_tx.send(EmbeddedEvent::Status(format!(
                         "Virtual display {width}x{height} siap; menunggu config/frame H.264..."
                     )));
                 }
             }
-            PacketHeader::Media { config, size, .. } => {
+            PacketHeader::Media {
+                config,
+                key_frame,
+                size,
+                ..
+            } => {
                 let payload = read_exact_vec(&mut stream, size)?;
                 if config {
-                    config_packet = Some(payload.clone());
+                    // Simpen SPS/PPS; ditulis menyang decoder bareng
+                    // keyframe sabanjure supaya urutane mesthi bener.
+                    config_packet = Some(payload);
+                    waiting_keyframe = true;
                     let _ = event_tx.send(EmbeddedEvent::Status(
-                        "Config H.264 diterima; menyiapkan decoder ffmpeg...".to_owned(),
+                        "Config H.264 diterima; menunggu keyframe...".to_owned(),
                     ));
-                } else if !announced_first_media {
+                    continue;
+                }
+                if waiting_keyframe && !key_frame {
+                    continue;
+                }
+                if !announced_first_media {
                     announced_first_media = true;
                     let _ = event_tx.send(EmbeddedEvent::Status(
                         "Packet video pertama diterima; decode frame pertama...".to_owned(),
@@ -691,10 +761,10 @@ fn run_video(
                 let Some((width, height)) = current_size else {
                     continue;
                 };
-                if decoder
+                let respawn = decoder
                     .as_ref()
-                    .is_none_or(|decoder| decoder.width != width || decoder.height != height)
-                {
+                    .is_none_or(|decoder| decoder.width != width || decoder.height != height);
+                if respawn {
                     decoder = Some(spawn_decoder(
                         width,
                         height,
@@ -705,17 +775,17 @@ fn run_video(
                     let _ = event_tx.send(EmbeddedEvent::Status(format!(
                         "Decoder ffmpeg {width}x{height} jalan; menunggu frame pertama..."
                     )));
-                    if !config {
-                        if let Some(config) = &config_packet {
-                            let decoder = decoder.as_mut().unwrap();
-                            decoder
-                                .stdin
-                                .write_all(config)
-                                .map_err(|error| format!("Decoder menolak config H.264: {error}"))?;
-                        }
-                    }
                 }
                 let decoder = decoder.as_mut().unwrap();
+                if waiting_keyframe {
+                    if let Some(config) = &config_packet {
+                        decoder
+                            .stdin
+                            .write_all(config)
+                            .map_err(|error| format!("Decoder menolak config H.264: {error}"))?;
+                    }
+                    waiting_keyframe = false;
+                }
                 decoder
                     .stdin
                     .write_all(&payload)
@@ -1204,6 +1274,27 @@ mod tests {
         ] {
             assert!(args.iter().any(|arg| arg == expected), "missing {expected}");
         }
+    }
+
+    #[test]
+    fn decoder_args_are_low_latency() {
+        let args = decoder_args(1280, 800);
+        let joined = args.join(" ");
+        // Probing stream mentah kudu dipateni, yen ora frame pertama
+        // ketahan nganti megabytes data kekumpul.
+        assert!(joined.contains("-probesize 32"), "{joined}");
+        assert!(joined.contains("-analyzeduration 0"), "{joined}");
+        assert!(joined.contains("-flags low_delay"), "{joined}");
+        assert!(joined.contains("-fps_mode passthrough"), "{joined}");
+        assert!(joined.contains("-flush_packets 1"), "{joined}");
+        assert!(
+            joined.contains("scale=1280:800:flags=fast_bilinear"),
+            "{joined}"
+        );
+        // nobuffer lan filter fps nahan frame ing pipe H.264 tanpa
+        // timestamp; wates fps ditindakake server max_fps=30.
+        assert!(!joined.contains("nobuffer"), "{joined}");
+        assert!(!joined.contains("fps="), "{joined}");
     }
 
     #[test]
