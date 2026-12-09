@@ -364,6 +364,10 @@ pub fn back_message(action: u8) -> Vec<u8> {
     vec![4, action] // BACK_OR_SCREEN_ON
 }
 
+pub fn reset_video_message() -> Vec<u8> {
+    vec![17] // RESET_VIDEO
+}
+
 pub fn get_clipboard_message() -> Vec<u8> {
     vec![8, 0] // GET_CLIPBOARD, copy_key=none
 }
@@ -946,7 +950,13 @@ fn build_server_args(
             config.width, config.height, config.dpi
         ));
         args.push("vd_destroy_content=true".to_owned());
-        args.push("vd_system_decorations=false".to_owned());
+        // Desktop virtual tanpa aplikasi butuh dekorasi sistem supaya
+        // launcher/taskbar Android nggambar frame; jendela aplikasi
+        // tetep tanpa dekorasi dobel.
+        args.push(format!(
+            "vd_system_decorations={}",
+            config.package.is_none()
+        ));
     }
     args
 }
@@ -1141,10 +1151,35 @@ fn run_session(
 
         let mut writer = control_stream;
         let start_package = config.package.clone();
+        let config_virtual_display = config.virtual_display;
         let writer_ready = Arc::clone(&display_ready);
         let writer_stop = Arc::clone(&stop);
         let writer_events = event_tx.clone();
         thread::spawn(move || {
+            if start_package.is_none() && config_virtual_display {
+                // Desktop virtual statis isa ora ngetokake frame pertama.
+                // Enteni display, banjur HOME + reset video kanggo micu
+                // encoder ngirim config/keyframe.
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !writer_ready.load(Ordering::SeqCst)
+                    && !writer_stop.load(Ordering::SeqCst)
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                if writer_ready.load(Ordering::SeqCst)
+                    && !writer_stop.load(Ordering::SeqCst)
+                {
+                    thread::sleep(Duration::from_millis(250));
+                    let _ = writer.write_all(&keycode_message(0, 3, 0));
+                    let _ = writer.write_all(&keycode_message(1, 3, 0));
+                    let _ = writer.write_all(&reset_video_message());
+                    let _ = writer.flush();
+                    let _ = writer_events.send(EmbeddedEvent::Status(
+                        "Desktop virtual dibangunkan; menunggu frame pertama...".to_owned(),
+                    ));
+                }
+            }
             if let Some(package) = start_package {
                 // scrcpy-server nolak START_APP yen virtual display durung
                 // dikenal (mung ngenteni 1 detik ing njero server). Enteni
@@ -1293,6 +1328,7 @@ mod tests {
         assert_eq!(text_message("halo")[0], 1);
         assert_eq!(keycode_message(0, 66, 0).len(), 14);
         assert_eq!(get_clipboard_message(), vec![8, 0]);
+        assert_eq!(reset_video_message(), vec![17]);
         let clip = set_clipboard_message(7, true, "halo");
         assert_eq!(clip[0], 9);
         assert_eq!(&clip[1..9], &7u64.to_be_bytes());

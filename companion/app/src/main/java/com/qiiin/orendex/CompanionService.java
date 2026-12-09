@@ -1,6 +1,11 @@
 package com.qiiin.orendex;
 
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
 import android.app.Service;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
 import android.content.Intent;
 import android.content.ComponentName;
 import android.content.pm.ApplicationInfo;
@@ -42,6 +47,7 @@ public class CompanionService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        startAsForeground();
         rootManager = new RootManager(this);
         running = true;
         if (rootManager.isEnabled()) {
@@ -51,6 +57,37 @@ public class CompanionService extends Service {
         }
         thread = new Thread(this::serve, "orendex-companion-server");
         thread.start();
+    }
+
+    private void startAsForeground() {
+        // Tanpa foreground service, Android nge-freeze proses cached lan
+        // HTTP companion timeout sanajan proses isih ana.
+        try {
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                manager.createNotificationChannel(new NotificationChannel(
+                        "orendex-companion",
+                        "OrenDex Companion",
+                        NotificationManager.IMPORTANCE_LOW));
+            }
+            Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? new Notification.Builder(this, "orendex-companion")
+                    : new Notification.Builder(this);
+            Notification notification = builder
+                    .setContentTitle("OrenDex Companion")
+                    .setContentText("Server lokal ADB aktif")
+                    .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                    .setOngoing(true)
+                    .build();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(28741, notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(28741, notification);
+            }
+        } catch (RuntimeException ignored) {
+            // Fallback background service tetep mlaku yen FGS ditolak ROM.
+        }
     }
 
     @Override
@@ -85,6 +122,10 @@ public class CompanionService extends Service {
     }
 
     private void handle(Socket socket) {
+        try {
+            socket.setSoTimeout(15_000);
+        } catch (IOException ignored) {
+        }
         try (Socket client = socket;
              BufferedReader reader = new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
              OutputStream output = client.getOutputStream()) {
@@ -101,6 +142,8 @@ public class CompanionService extends Service {
             // Exact allowlisted routes only. Root actions require POST and
             // accept no command or parameter from the network.
             String body;
+            int status = 200;
+            String statusText = "OK";
             if ("GET".equals(method) && "/health".equals(path)) {
                 body = "ok\n";
             } else if ("GET".equals(method) && "/apps".equals(path)) {
@@ -115,10 +158,13 @@ public class CompanionService extends Service {
             } else if ("POST".equals(method) && path.startsWith("/root/action/")) {
                 body = rootAction(path.substring("/root/action/".length()));
             } else {
+                status = 404;
+                statusText = "Not Found";
                 body = "not found\n";
             }
             byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-            String header = "HTTP/1.0 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: "
+            String header = "HTTP/1.0 " + status + " " + statusText
+                    + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: "
                     + bytes.length + "\r\nConnection: close\r\n\r\n";
             output.write(header.getBytes(StandardCharsets.UTF_8));
             output.write(bytes);

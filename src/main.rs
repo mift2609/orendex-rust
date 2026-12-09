@@ -53,6 +53,8 @@ struct EmbeddedWindow {
     frame_received: bool,
     last_frame: Option<EmbeddedFrame>,
     fallback_started: bool,
+    touch_down: bool,
+    last_touch: Option<(i32, i32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +68,7 @@ enum Panel {
     Macro,
     Connection,
     Clipboard,
+    Recents,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,6 +101,8 @@ struct DexApp {
     model: String,
     battery: Option<u8>,
     apps: Vec<AndroidApp>,
+    last_companion_apps: Vec<AndroidApp>,
+    companion_recovery_at: Option<Instant>,
     notifications: Vec<PhoneNotification>,
     companion_ok: bool,
     root_granted: bool,
@@ -153,6 +158,7 @@ struct DexApp {
     macro_value: String,
     clipboard_text: String,
     clipboard_received: String,
+    file_path: String,
     clipboard_seq: u64,
     bg_status_tx: Sender<String>,
     bg_status_rx: Receiver<String>,
@@ -172,6 +178,8 @@ impl DexApp {
             model: "Android".to_owned(),
             battery: None,
             apps: Vec::new(),
+            last_companion_apps: Vec::new(),
+            companion_recovery_at: None,
             notifications: Vec::new(),
             companion_ok: false,
             root_granted: false,
@@ -231,6 +239,7 @@ impl DexApp {
             macro_value: "KEYCODE_SPACE".to_owned(),
             clipboard_text: String::new(),
             clipboard_received: String::new(),
+            file_path: String::new(),
             clipboard_seq: 1,
             bg_status_tx,
             bg_status_rx,
@@ -319,11 +328,15 @@ impl DexApp {
             } else {
                 self.request_desktop_fullscreen(ctx);
             }
-        } else if fullscreen_active
-            && ctx.input(|input| input.key_pressed(egui::Key::Escape))
-        {
+        } else if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            // Esc nutup panel/drawer dhisik; fullscreen mung metu yen ora
+            // ana panel sing mbukak.
             self.suppress_escape = true;
-            self.exit_desktop_fullscreen(ctx);
+            if self.panel != Panel::None {
+                self.panel = Panel::None;
+            } else if fullscreen_active {
+                self.exit_desktop_fullscreen(ctx);
+            }
         }
     }
 
@@ -556,12 +569,32 @@ impl DexApp {
             ],
         );
         self.companion_ok = companion_get("/health").is_some_and(|body| body.trim() == "ok");
+        if !self.companion_ok {
+            // Android isa nge-freeze proses companion sing cached. Coba
+            // uripake maneh paling cepet saben 30 detik, dudu saben refresh.
+            let due = self
+                .companion_recovery_at
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+            if due {
+                self.companion_recovery_at = Some(Instant::now());
+                if self.start_companion(&serial) {
+                    self.companion_ok = true;
+                }
+            }
+        }
         let mut companion_apps = Vec::new();
         if self.companion_ok {
             if let Some(body) = companion_get_timeout("/apps", 15) {
                 companion_apps = parse_companion_apps(&body);
             }
             self.refresh_notifications();
+        }
+        if !companion_apps.is_empty() {
+            self.last_companion_apps = companion_apps.clone();
+        } else if !self.last_companion_apps.is_empty() {
+            // Aja ngganti label/ikon asli karo fallback ADB mung merga
+            // companion lagi timeout/freeze sedhela.
+            companion_apps = self.last_companion_apps.clone();
         }
         self.refresh_root_status();
         // Gabung karo daftar ADB: companion menang label/ikon, nanging
@@ -669,6 +702,11 @@ impl DexApp {
             .and_then(|s| s.trim().parse::<u32>().ok())
         {
             self.brightness = value.min(255);
+        }
+        if let Some(value) = adb_shell(&serial, &["dumpsys", "audio"])
+            .and_then(|output| parse_media_volume(&output))
+        {
+            self.volume = value.min(15);
         }
     }
 
@@ -789,11 +827,19 @@ impl DexApp {
             minimized: false,
             maximized: false,
             restore_pos: None,
-            restore_size: None,
+            restore_size: Some(if self.fullscreen {
+                Vec2::new(1240.0, 660.0)
+            } else if virtual_display {
+                Vec2::new(960.0, 600.0)
+            } else {
+                Vec2::new(460.0, 660.0)
+            }),
             started_at: Instant::now(),
             frame_received: false,
             last_frame: None,
             fallback_started: false,
+            touch_down: false,
+            last_touch: None,
         });
         self.active_window = Some(id);
         self.focus_request = Some(id);
@@ -1025,6 +1071,15 @@ impl DexApp {
             if self.active_window == Some(id) {
                 self.active_window = self.windows.last().map(|window| window.id);
             }
+            if let Some(index) = self
+                .external
+                .iter()
+                .position(|app| app.package == window.key)
+            {
+                let mut app = self.external.remove(index);
+                let _ = app.child.kill();
+                let _ = app.child.wait();
+            }
             self.status = format!("Jendela {} ditutup", window.label);
         }
     }
@@ -1234,7 +1289,10 @@ enum Action {
     ClearMacro,
     SaveMacro,
     LoadMacro(usize),
+    DeleteMacro(usize),
     RunMacro,
+    SendFilePath,
+    CloseExternal(String),
     FocusWindow(u64),
     MinimizeWindow(u64),
     ToggleMaximizeWindow(u64),
@@ -1334,8 +1392,11 @@ impl eframe::App for DexApp {
             })
             .collect();
         let active_window = self.active_window;
-        let external_running: Vec<String> =
-            self.external.iter().map(|app| app.label.clone()).collect();
+        let external_running: Vec<(String, String)> = self
+            .external
+            .iter()
+            .map(|app| (app.package.clone(), app.label.clone()))
+            .collect();
         let mut actions: Vec<Action> = Vec::new();
 
         egui::TopBottomPanel::bottom("taskbar")
@@ -1358,11 +1419,19 @@ impl eframe::App for DexApp {
                     for (icon, code, tip) in [
                         ("◀", "KEYCODE_BACK", "Back"),
                         ("●", "KEYCODE_HOME", "Home"),
-                        ("■", "KEYCODE_APP_SWITCH", "Recents"),
                     ] {
                         if ui.add_sized([42.0, 42.0], egui::Button::new(icon)).on_hover_text(tip).clicked() {
                             actions.push(Action::Key(code));
                         }
+                    }
+                    // Recents Android ing virtual display Flip3 kosong lan
+                    // macet; nganggo panel jendela OrenDex dhewe.
+                    if ui
+                        .add_sized([42.0, 42.0], egui::Button::new("■"))
+                        .on_hover_text("Jendela terbuka")
+                        .clicked()
+                    {
+                        actions.push(Action::TogglePanel(Panel::Recents));
                     }
                     ui.separator();
                     for app in &pinned {
@@ -1392,13 +1461,17 @@ impl eframe::App for DexApp {
                                 actions.push(Action::FocusWindow(*id));
                             }
                         }
-                        for label in &external_running {
-                            let _ = ui
+                        for (key, label) in &external_running {
+                            if ui
                                 .add_sized(
                                     [104.0, 42.0],
-                                    egui::Button::new(format!("↗ {label}")),
+                                    egui::Button::new(format!("↗ {label} ✕")),
                                 )
-                                .on_hover_text("Fallback scrcpy eksternal");
+                                .on_hover_text("Tutup fallback scrcpy eksternal")
+                                .clicked()
+                            {
+                                actions.push(Action::CloseExternal(key.clone()));
+                            }
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1523,7 +1596,6 @@ impl eframe::App for DexApp {
 impl DexApp {
 
     fn show_embedded_windows(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
-        let fullscreen = self.fullscreen;
         let mouse_enabled = self.mouse_mode != InputMode::Disabled;
         let keyboard_enabled = self.keyboard_mode != InputMode::Disabled;
         for window in &mut self.windows {
@@ -1532,19 +1604,18 @@ impl DexApp {
             }
             let mut open = true;
             let aspect = window.display_size.0 as f32 / window.display_size.1.max(1) as f32;
-            let default_size = if fullscreen {
-                [1280.0, 760.0]
-            } else if aspect >= 1.0 {
-                [960.0, 600.0]
-            } else {
-                [460.0, 760.0]
-            };
             let screen = ctx.screen_rect();
             let cascade = ((window.id % 5) as f32) * 28.0;
             let mut builder = egui::Window::new(&window.label)
-                .id(egui::Id::new(("orendex-embedded", window.id)))
+                // Id beda kanggo maximized/restore supaya egui ora
+                // ngelingi rect maximized nalika pulih.
+                .id(egui::Id::new((
+                    "orendex-embedded",
+                    window.id,
+                    window.maximized,
+                )))
                 .open(&mut open)
-                .resizable(!window.maximized)
+                .resizable(false)
                 .collapsible(false)
                 .frame(
                     egui::Frame::none()
@@ -1568,11 +1639,13 @@ impl DexApp {
                         screen.top() + 56.0 + cascade,
                     )
                 });
-                let size = window
-                    .restore_size
-                    .map(|size| [size.x, size.y])
-                    .unwrap_or(default_size);
-                builder = builder.default_pos(pos).default_size(size);
+                let size = window.restore_size.unwrap_or(Vec2::new(960.0, 600.0));
+                let size = Vec2::new(
+                    size.x.clamp(420.0, (screen.width() - 20.0).max(420.0)),
+                    size.y.clamp(300.0, (screen.height() - 96.0).max(300.0)),
+                );
+                window.restore_size = Some(size);
+                builder = builder.default_pos(pos).fixed_size(size);
             }
             let response = builder.show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -1671,24 +1744,41 @@ impl DexApp {
                     }
                     if mouse_enabled {
                         if let Some(handle) = &window.handle {
-                            let pointer = response.interact_pointer_pos();
-                            if let Some(pointer) = pointer {
-                                if let Some((x, y)) = embedded::map_coordinate(
+                            // Klik cendhak ora mesthi micu drag_started ing
+                            // egui, dadi touch down/up dijupuk langsung saka
+                            // pointer. Tanpa iki tap ing Galeri ora tekan HP.
+                            let (pressed, released, pointer_pos) = ctx.input(|input| {
+                                (
+                                    input.pointer.primary_pressed(),
+                                    input.pointer.primary_released(),
+                                    input.pointer.interact_pos(),
+                                )
+                            });
+                            let mapped = pointer_pos.and_then(|pointer| {
+                                embedded::map_coordinate(
                                     (pointer.x, pointer.y),
                                     (rect.min.x, rect.min.y),
                                     (rect.width(), rect.height()),
                                     window.display_size,
-                                ) {
-                                    if response.drag_started() {
-                                        let _ = handle.send_control(embedded::touch_message(
-                                            0,
-                                            x,
-                                            y,
-                                            window.display_size.0,
-                                            window.display_size.1,
-                                            1,
-                                        ));
-                                    } else if response.dragged() {
+                                )
+                            });
+                            if pressed && response.hovered() {
+                                if let Some((x, y)) = mapped {
+                                    window.touch_down = true;
+                                    window.last_touch = Some((x, y));
+                                    let _ = handle.send_control(embedded::touch_message(
+                                        0,
+                                        x,
+                                        y,
+                                        window.display_size.0,
+                                        window.display_size.1,
+                                        1,
+                                    ));
+                                }
+                            } else if window.touch_down && !released {
+                                if let Some((x, y)) = mapped {
+                                    if window.last_touch != Some((x, y)) {
+                                        window.last_touch = Some((x, y));
                                         let _ = handle.send_control(embedded::touch_message(
                                             2,
                                             x,
@@ -1698,17 +1788,22 @@ impl DexApp {
                                             1,
                                         ));
                                     }
-                                    if response.drag_stopped() {
-                                        let _ = handle.send_control(embedded::touch_message(
-                                            1,
-                                            x,
-                                            y,
-                                            window.display_size.0,
-                                            window.display_size.1,
-                                            0,
-                                        ));
-                                    }
                                 }
+                            }
+                            if released && window.touch_down {
+                                let (x, y) = mapped
+                                    .or(window.last_touch)
+                                    .unwrap_or((0, 0));
+                                window.touch_down = false;
+                                window.last_touch = None;
+                                let _ = handle.send_control(embedded::touch_message(
+                                    1,
+                                    x,
+                                    y,
+                                    window.display_size.0,
+                                    window.display_size.1,
+                                    0,
+                                ));
                             }
                             if response.hovered() {
                                 let scroll = ctx.input(|input| input.smooth_scroll_delta);
@@ -1734,11 +1829,35 @@ impl DexApp {
                             }
                         }
                     }
+                    if !window.maximized {
+                        let handle_rect = egui::Rect::from_min_size(
+                            ui.max_rect().max - Vec2::splat(22.0),
+                            Vec2::splat(22.0),
+                        );
+                        let resize = ui.interact(
+                            handle_rect,
+                            egui::Id::new(("orendex-resize", window.id)),
+                            egui::Sense::drag(),
+                        );
+                        ui.painter().text(
+                            handle_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "◢",
+                            egui::FontId::proportional(15.0),
+                            Color32::from_rgb(170, 200, 232),
+                        );
+                        if resize.dragged() {
+                            let delta = resize.drag_delta();
+                            if let Some(size) = &mut window.restore_size {
+                                size.x = (size.x + delta.x).clamp(420.0, 2400.0);
+                                size.y = (size.y + delta.y).clamp(300.0, 1600.0);
+                            }
+                        }
+                    }
                 });
             if let Some(inner) = response {
                 if !window.maximized {
                     window.restore_pos = Some(inner.response.rect.min);
-                    window.restore_size = Some(inner.response.rect.size());
                 }
                 if inner.response.clicked() {
                     actions.push(Action::FocusWindow(window.id));
@@ -1798,10 +1917,15 @@ impl DexApp {
         }
 
         if let Some(id) = self.focus_request.take() {
+            let maximized = self
+                .windows
+                .iter()
+                .find(|window| window.id == id)
+                .is_some_and(|window| window.maximized);
             ctx.memory_mut(|memory| {
                 memory.areas_mut().move_to_top(egui::LayerId::new(
                     egui::Order::Middle,
-                    egui::Id::new(("orendex-embedded", id)),
+                    egui::Id::new(("orendex-embedded", id, maximized)),
                 ));
             });
         }
@@ -1878,9 +2002,11 @@ impl DexApp {
     }
 
     fn show_connection(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let mut open = true;
         egui::Window::new("Pengelola sambungan")
+            .open(&mut open)
             .anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -86.0])
-            .fixed_size([520.0, 650.0])
+            .fixed_size([520.0, Self::panel_height(ctx, 650.0)])
             .resizable(false)
             .collapsible(false)
             .show(ctx, |ui| {
@@ -1957,6 +2083,9 @@ impl DexApp {
                     "Sambung ulang membersihkan forward/session lama, memulai companion, forward ulang, lalu refresh aplikasi dan notifikasi.",
                 );
             });
+        if !open {
+            self.panel = Panel::None;
+        }
     }
 
     fn show_drawer(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>, t: f32) {
@@ -2057,7 +2186,30 @@ impl DexApp {
             });
     }
 
+    fn panel_height(ctx: &egui::Context, desired: f32) -> f32 {
+        desired.min((ctx.screen_rect().height() - 110.0).max(300.0))
+    }
+
     fn show_panel(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        if self.panel == Panel::Drawer {
+            let screen = ctx.screen_rect();
+            let width = (screen.width() - 36.0).clamp(520.0, 1060.0);
+            let height = (screen.height() - 112.0).clamp(420.0, 680.0);
+            let drawer_rect = egui::Rect::from_min_size(
+                egui::pos2(18.0, screen.height() - 86.0 - height),
+                Vec2::new(width, height),
+            );
+            let (pressed, pos) = ctx.input(|input| {
+                (input.pointer.primary_pressed(), input.pointer.interact_pos())
+            });
+            if pressed {
+                if let Some(pos) = pos {
+                    if !drawer_rect.contains(pos) && pos.y < screen.height() - 72.0 {
+                        self.panel = Panel::None;
+                    }
+                }
+            }
+        }
         let drawer_t = ctx.animate_bool(
             egui::Id::new("drawer-anim"),
             self.panel == Panel::Drawer,
@@ -2068,9 +2220,11 @@ impl DexApp {
         match self.panel {
             Panel::None | Panel::Drawer => {}
             Panel::Notifications => {
+                let mut open = true;
                 egui::Window::new("Notifikasi")
+                    .open(&mut open)
                     .anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -86.0])
-                    .fixed_size([430.0, 560.0])
+                    .fixed_size([430.0, Self::panel_height(ctx, 560.0)])
                     .resizable(false)
                     .collapsible(false)
                     .show(ctx, |ui| {
@@ -2090,11 +2244,16 @@ impl DexApp {
                             }
                         });
                     });
+                if !open {
+                    self.panel = Panel::None;
+                }
             }
             Panel::QuickSettings => {
+                let mut open = true;
                 egui::Window::new("Quick settings")
+                    .open(&mut open)
                     .anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -86.0])
-                    .fixed_size([430.0, 520.0])
+                    .fixed_size([430.0, Self::panel_height(ctx, 520.0)])
                     .resizable(false)
                     .collapsible(false)
                     .show(ctx, |ui| {
@@ -2108,16 +2267,21 @@ impl DexApp {
                             actions.push(Action::ApplyBrightness);
                         }
                         ui.label(format!("Volume media: {}", self.volume));
-                        ui.add(egui::Slider::new(&mut self.volume, 0..=25));
+                        ui.add(egui::Slider::new(&mut self.volume, 0..=15));
                         if ui.button("Terapkan volume").clicked() {
                             actions.push(Action::ApplyVolume);
                         }
                     });
+                if !open {
+                    self.panel = Panel::None;
+                }
             }
             Panel::Media => {
+                let mut open = true;
                 egui::Window::new("Media")
+                    .open(&mut open)
                     .anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -86.0])
-                    .fixed_size([390.0, 300.0])
+                    .fixed_size([390.0, Self::panel_height(ctx, 300.0)])
                     .resizable(false)
                     .collapsible(false)
                     .show(ctx, |ui| {
@@ -2144,12 +2308,17 @@ impl DexApp {
                             }
                         });
                     });
+                if !open {
+                    self.panel = Panel::None;
+                }
             }
             Panel::Clipboard => {
                 let has_window = !self.windows.is_empty();
+                let mut open = true;
                 egui::Window::new("Clipboard")
+                    .open(&mut open)
                     .anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -86.0])
-                    .fixed_size([460.0, 560.0])
+                    .fixed_size([460.0, Self::panel_height(ctx, 560.0)])
                     .resizable(false)
                     .collapsible(false)
                     .show(ctx, |ui| {
@@ -2193,6 +2362,46 @@ impl DexApp {
                         }
                         ui.small("Owah-owahan clipboard ing HP uga dikirim otomatis nalika jendela embedded aktif.");
                     });
+                if !open {
+                    self.panel = Panel::None;
+                }
+            }
+            Panel::Recents => {
+                let mut open = true;
+                let windows: Vec<(u64, String, bool)> = self
+                    .windows
+                    .iter()
+                    .map(|window| (window.id, window.label.clone(), window.minimized))
+                    .collect();
+                egui::Window::new("Jendela terbuka")
+                    .open(&mut open)
+                    .anchor(egui::Align2::LEFT_BOTTOM, [18.0, -86.0])
+                    .fixed_size([430.0, Self::panel_height(ctx, 420.0)])
+                    .resizable(false)
+                    .collapsible(false)
+                    .show(ctx, |ui| {
+                        if windows.is_empty() {
+                            ui.label("Durung ana jendela aplikasi sing mbukak.");
+                        }
+                        for (id, label, minimized) in windows {
+                            ui.horizontal(|ui| {
+                                ui.label(if minimized {
+                                    format!("{label} (minimal)")
+                                } else {
+                                    label.clone()
+                                });
+                                if ui.button("Fokus").clicked() {
+                                    actions.push(Action::FocusWindow(id));
+                                }
+                                if ui.button("Tutup").clicked() {
+                                    actions.push(Action::CloseWindow(id));
+                                }
+                            });
+                        }
+                    });
+                if !open {
+                    self.panel = Panel::None;
+                }
             }
             Panel::Settings => self.show_settings(ctx, actions),
             Panel::Macro => self.show_macro(ctx, actions),
@@ -2201,12 +2410,15 @@ impl DexApp {
     }
 
     fn show_settings(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let mut open = true;
         egui::Window::new("Pengaturan OrenDex")
+            .open(&mut open)
             .anchor(egui::Align2::RIGHT_BOTTOM, [-18.0, -86.0])
-            .fixed_size([520.0, 680.0])
+            .fixed_size([520.0, Self::panel_height(ctx, 680.0)])
             .resizable(false)
             .collapsible(false)
             .show(ctx, |ui| {
+              egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.heading("Device ADB");
                 if self.devices.is_empty() {
                     ui.label("Belum ada device.");
@@ -2252,7 +2464,11 @@ impl DexApp {
                 ui.label("Embedded memakai input SDK scrcpy. UHID hanya berlaku pada fallback eksternal.");
                 ui.separator();
                 ui.heading("File, screenshot, clipboard");
-                ui.label("Seret file menyang jendela OrenDex kanggo ngirim menyang Download/OrenDex ing HP liwat ADB.");
+                ui.label("Seret file menyang jendela OrenDex, utawa isi path file ing ngisor, kanggo ngirim menyang Download/OrenDex ing HP liwat ADB.");
+                ui.text_edit_singleline(&mut self.file_path);
+                if ui.button("Kirim file menyang HP").clicked() {
+                    actions.push(Action::SendFilePath);
+                }
                 ui.label("Tombol 📷 ing jendela embedded nyimpen screenshot PNG menyang folder Pictures.");
                 ui.label("Clipboard teks liwat panel 📋; butuh jendela embedded aktif.");
                 egui::ComboBox::from_label("Keyboard")
@@ -2269,17 +2485,24 @@ impl DexApp {
                             ui.selectable_value(&mut self.mouse_mode, mode, mode.label());
                         }
                     });
+              });
             });
+        if !open {
+            self.panel = Panel::None;
+        }
     }
 
     fn show_macro(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let mut open = true;
         egui::Window::new("Macro / gaming dasar")
+            .open(&mut open)
             .anchor(egui::Align2::LEFT_BOTTOM, [18.0, -86.0])
-            .fixed_size([620.0, 640.0])
+            .fixed_size([620.0, Self::panel_height(ctx, 640.0)])
             .resizable(false)
             .collapsible(false)
             .show(ctx, |ui| {
                 ui.label("Macro dikirim lewat ADB. Ini bukan overlay FPS/gyro.");
+                ui.label(RichText::new(&self.status).small());
                 ui.horizontal(|ui| {
                     ui.label("Profil");
                     ui.text_edit_singleline(&mut self.macro_name);
@@ -2327,11 +2550,19 @@ impl DexApp {
                 ui.separator();
                 ui.label("Profil tersimpan:");
                 for (index, (name, steps)) in self.macro_profiles.iter().enumerate() {
-                    if ui.button(format!("{name} ({} langkah)", steps.len())).clicked() {
-                        actions.push(Action::LoadMacro(index));
-                    }
+                    ui.horizontal(|ui| {
+                        if ui.button(format!("{name} ({} langkah)", steps.len())).clicked() {
+                            actions.push(Action::LoadMacro(index));
+                        }
+                        if ui.button("Hapus").clicked() {
+                            actions.push(Action::DeleteMacro(index));
+                        }
+                    });
                 }
             });
+        if !open {
+            self.panel = Panel::None;
+        }
     }
 
     fn handle_action(&mut self, action: Action) {
@@ -2412,10 +2643,18 @@ impl DexApp {
                     "text" => format!("text {}", self.macro_value.trim()),
                     _ => format!("sleep {}", self.macro_value.trim()),
                 };
+                self.status = format!("Langkah macro ditambah: {step}");
                 self.macro_steps.push(step);
             }
-            Action::ClearMacro => self.macro_steps.clear(),
+            Action::ClearMacro => {
+                self.macro_steps.clear();
+                self.status = "Langkah macro dibersihkan".to_owned();
+            }
             Action::SaveMacro => {
+                if self.macro_steps.is_empty() {
+                    self.status = "Tambah langkah macro dhisik sadurunge nyimpen profil".to_owned();
+                    return;
+                }
                 let name = if self.macro_name.trim().is_empty() {
                     "Profil".to_owned()
                 } else {
@@ -2437,7 +2676,34 @@ impl DexApp {
                     self.macro_steps = steps;
                 }
             }
+            Action::DeleteMacro(index) => {
+                if index < self.macro_profiles.len() {
+                    let (name, _) = self.macro_profiles.remove(index);
+                    match save_macro_profiles(&self.macro_profiles) {
+                        Ok(()) => self.status = format!("Profil macro {name} dihapus"),
+                        Err(error) => {
+                            self.status = format!("Gagal menghapus macro: {error}")
+                        }
+                    }
+                }
+            }
             Action::RunMacro => self.run_macro(),
+            Action::SendFilePath => {
+                let path = PathBuf::from(self.file_path.trim());
+                if self.file_path.trim().is_empty() || !path.is_file() {
+                    self.status = format!("File ora ketemu: {}", self.file_path.trim());
+                } else {
+                    self.send_file_to_phone(path);
+                }
+            }
+            Action::CloseExternal(key) => {
+                if let Some(index) = self.external.iter().position(|app| app.package == key) {
+                    let mut app = self.external.remove(index);
+                    let _ = app.child.kill();
+                    let _ = app.child.wait();
+                    self.status = format!("Fallback eksternal {} ditutup", app.label);
+                }
+            }
             Action::BootRetry => {
                 self.boot_error = None;
                 self.boot_pending = true;
@@ -2890,6 +3156,35 @@ fn setting_bool(serial: &str, namespace: &str, key: &str) -> Option<bool> {
     })
 }
 
+fn parse_media_volume(output: &str) -> Option<u32> {
+    // dumpsys audio: blok "- STREAM_MUSIC:" banjur baris
+    // "Current: 1 (earpiece): 7\\70, 2 (speaker): 7\\70, ...".
+    let mut in_music = false;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed == "- STREAM_MUSIC:" {
+            in_music = true;
+            continue;
+        }
+        if in_music && trimmed.starts_with("- STREAM_") {
+            break;
+        }
+        if in_music && trimmed.starts_with("Current:") {
+            if let Some(speaker) = trimmed.split("2 (speaker):").nth(1) {
+                let digits: String = speaker
+                    .trim()
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(value) = digits.parse::<u32>() {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn parse_rss_mb(status: &str) -> u64 {
     status
         .lines()
@@ -3262,9 +3557,20 @@ fn parse_cli_open_app(args: &[String]) -> Result<Option<String>, String> {
 
 fn print_apps() {
     let output = command_output("adb", &["devices"]).unwrap_or_default();
-    let Some(serial) = parse_devices(&output).into_iter().next() else {
-        eprintln!("HP belum terbaca ADB");
-        std::process::exit(1);
+    let devices = parse_devices(&output);
+    let serial = match std::env::var("ORENDEX_SERIAL") {
+        Ok(requested) if devices.iter().any(|device| device == &requested) => requested,
+        Ok(requested) => {
+            eprintln!("ORENDEX_SERIAL {requested} ora ana ing daftar ADB");
+            std::process::exit(1);
+        }
+        Err(_) => match devices.into_iter().next() {
+            Some(serial) => serial,
+            None => {
+                eprintln!("HP belum terbaca ADB");
+                std::process::exit(1);
+            }
+        },
     };
     let output = adb_shell(
         &serial,
@@ -3370,6 +3676,13 @@ mod tests {
         assert_eq!(filter_apps(&merged, "user").len(), 1);
         assert_eq!(filter_apps(&merged, "chrome").len(), 1);
         assert_eq!(filter_apps(&merged, "").len(), 3);
+    }
+
+    #[test]
+    fn parses_media_volume_from_dumpsys() {
+        let output = "- STREAM_RING:\n   Current: 2 (speaker): 5\\50\n- STREAM_MUSIC:\n   Muted: false\n   Current: 1 (earpiece): 7\\70, 2 (speaker): 9\\90, 4 (headset): 8\\80\n- STREAM_ALARM:\n   Current: 2 (speaker): 6\\60\n";
+        assert_eq!(parse_media_volume(output), Some(9));
+        assert_eq!(parse_media_volume("ora ana"), None);
     }
 
     #[test]
